@@ -31,7 +31,7 @@ impl Default for PageQuery {
         }
     }
 }
-fn bad(message: &str) -> ApiError {
+pub(crate) fn bad(message: &str) -> ApiError {
     (StatusCode::BAD_REQUEST, Json(json!({"error":message})))
 }
 pub(crate) fn validate_session_id(id: &str) -> Result<(), ApiError> {
@@ -131,7 +131,7 @@ pub(crate) async fn read_resource(
     })
 }
 
-fn page_total(
+pub(crate) fn page_total(
     paging: &rpc::Paging,
     requested: &rpc::Paging,
     count: usize,

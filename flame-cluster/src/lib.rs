@@ -6,6 +6,7 @@ mod join;
 mod listing;
 mod nodes;
 mod sessions;
+mod volumes;
 
 pub mod rpc {
     tonic::include_proto!("flame.v1");
@@ -62,6 +63,7 @@ fn scoped_resource_routes() -> Router<AppState> {
     resource_routes()
         .route("/sessions/{id}", get(sessions::detail))
         .route("/sessions/{id}/tasks", get(listing::tasks))
+        .route("/volumes", get(volumes::list))
 }
 
 fn build_router(default: AppState, connections: Vec<(String, AppState)>) -> Router {

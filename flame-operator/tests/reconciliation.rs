@@ -64,6 +64,10 @@ fn only_control_plane_pods_are_rendered() {
     assert_eq!(pod["containers"][0]["name"], "session-manager");
     assert_eq!(pod["containers"].as_array().unwrap().len(), 1);
     assert_eq!(pod["automountServiceAccountToken"], false);
+    let config = objects.iter().find(|o| o["kind"] == "ConfigMap").unwrap();
+    let yaml: Value =
+        serde_yaml::from_str(config["data"]["flame-cluster.yaml"].as_str().unwrap()).unwrap();
+    assert!(yaml["cluster"].get("volumes").is_none());
     assert!(
         !objects
             .iter()
@@ -83,6 +87,62 @@ fn only_control_plane_pods_are_rendered() {
         pvc["metadata"]["annotations"]["flame.xflops.io/retain"],
         "true"
     );
+}
+
+#[test]
+fn volume_controller_shares_only_the_pod_socket_with_session_manager() {
+    let mut spec = spec();
+    spec.volumes = Some(serde_json::from_value(json!({})).unwrap());
+    let objects = resources::flame_resources(
+        "flame",
+        "flame-system",
+        "cluster-uid",
+        &spec,
+        &spec.image,
+        &[],
+    )
+    .unwrap();
+    let config = objects.iter().find(|o| o["kind"] == "ConfigMap").unwrap();
+    let yaml: Value =
+        serde_yaml::from_str(config["data"]["flame-cluster.yaml"].as_str().unwrap()).unwrap();
+    let endpoint = yaml["cluster"]["volumes"]["nfs"].as_str().unwrap();
+    assert_eq!(endpoint, "unix:///volume-driver/controller.sock");
+    let deployment = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
+    let pod = &deployment["spec"]["template"]["spec"];
+    let container = &pod["containers"][1];
+    assert_eq!(container["name"], "volume-controller");
+    assert!(
+        container["image"]
+            .as_str()
+            .unwrap()
+            .starts_with("registry.k8s.io/sig-storage/nfsplugin:v4.11.0@sha256:")
+    );
+    assert_eq!(container["args"][0], format!("--endpoint={endpoint}"));
+    assert_eq!(container["securityContext"]["privileged"], true);
+    let socket = json!({"name":"volume-socket","mountPath":"/volume-driver"});
+    assert_eq!(container["volumeMounts"][0], socket);
+    assert!(
+        pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .contains(&socket)
+    );
+    assert!(
+        pod["volumes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"volume-socket","emptyDir":{}}))
+    );
+    assert!(pod.get("hostNetwork").is_none());
+    assert!(!objects.iter().any(|o| {
+        o["kind"] == "Service"
+            && o["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .contains("volume-controller")
+    }));
+    spec.volumes.as_mut().unwrap().image = "--privileged".into();
+    assert!(resources::validate_flame("flame", &spec).is_err());
 }
 
 #[test]

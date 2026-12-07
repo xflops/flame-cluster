@@ -9,6 +9,7 @@ service Frontend {
   rpc ListSessions(ListSessionsRequest) returns (SessionList);
   rpc ListExecutors(ListExecutorsRequest) returns (ExecutorList);
   rpc ListTasks(ListTasksRequest) returns (TaskList);
+  rpc ListVolumes(ListVolumesRequest) returns (VolumeList);
   rpc GetSession(GetSessionRequest) returns (Session);
   rpc CloseSession(CloseSessionRequest) returns (Session);
   rpc SuspendSession(SuspendSessionRequest) returns (Session);
@@ -52,6 +53,34 @@ message ListTasksRequest {
 }
 message TaskList {
   repeated Task tasks = 1;
+  Paging paging = 2;
+}
+// Volume fields follow xflops/flame revision 6f72808e. Driver parameters,
+// handles, context and events are intentionally omitted from this projection.
+message ListVolumesRequest {
+  Paging paging = 2;
+}
+message VolumeAttributes {
+  string name = 1;
+  string driver = 2;
+  optional uint64 capacity_bytes = 4;
+  bool read_only = 5;
+}
+enum VolumeState {
+  VOLUME_STATE_PROVISIONING = 0;
+  VOLUME_STATE_READY = 1;
+  VOLUME_STATE_DELETING = 2;
+  VOLUME_STATE_FAILED = 3;
+}
+message Volume {
+  string id = 1;
+  VolumeAttributes attributes = 2;
+  VolumeState state = 3;
+  optional string driver_name = 4;
+  optional uint64 capacity_bytes = 7;
+}
+message VolumeList {
+  repeated Volume volumes = 1;
   Paging paging = 2;
 }
 message Metadata {

@@ -6,6 +6,10 @@ const inventory = {
   nodes:[{metadata:{name:'flm-worker-01',namespace:'training-ns',generation:1},spec:{clusterRef:'training-1',address:'192.168.3.8',shims:['host','cri'],maxExecutors:10,pythonVersion:'3.12',manageObjectCache:true},readiness:'Ready',status:{pciDevices:[{address:'0000:03:00.0',vendor_id:'10de',device_id:'1234',class_id:'030000',driver:'',numa_node:0}],capacity:{gpu:0,cpu:8,memory:16*1024**3},observedGeneration:1,hostname:'flm-worker-01',registered:true,cacheReady:true,lastHeartbeatTime:'2026-11-14T00:00:00Z',installedVersion:'0.8.0',configHash:'ready-worker-hash',fem:{activeState:'active',subState:'running',message:'success'},objectCache:{activeState:'active',subState:'running',message:'success'},conditions:[{type:'Ready',status:'True',reason:'Registered',message:'Worker registered and services active'}]}}],
   sessions:[{metadata:{id:'session-42'},spec:{application:'flmping',priority:1},status:{state:0,running:2,pending:3,succeed:16,failed:0,creation_time:1794614400000}}],
   executors:[{metadata:{id:'executor-01'},spec:{node:'flm-worker-01',application:'flmping',shim:3,resreq:{cpu:2,memory:1024**3}},status:{state:4,session_id:'session-42'}}],
+  volumes:[
+    {id:'volume-1',name:'training-data',driver:'nfs',driverName:'nfs-plugin',state:'Ready',capacity:2*1024**3,requestedCapacity:1024**3,readOnly:true},
+    ...Array.from({length:12},(_,index)=>({id:`sample-${index}`,name:`sample-${index}`,driver:'none',state:'Provisioning',capacity:null,readOnly:false})),
+  ],
 };
 const stateNames = {nodes:['Pending','Ready','Not ready','Disabled','Deleting'],applications:['Enabled','Disabled'],sessions:['Open','Closed','Suspending','Suspended'],executors:['Unknown','Void','Idle','Binding','Bound','Unbinding','Releasing','Released']};
 const clusterConfiguration = (name, endpoint) => ({
@@ -78,7 +82,7 @@ test('root is the console and reads only its active Flame resource',async({page}
   await expect(clusters.locator('option')).toHaveText(['Training Flame']);
   await expect(clusters).toHaveValue('training');
   expect(paths.every(p=>['/api/connections',scoped('connection'),scoped('nodes')].includes(p))).toBe(true);
-  await expect(page.locator('#navigation a')).toHaveText(['Dashboard','Nodes','Executors','Applications','Sessions','Settings']);
+  await expect(page.locator('#navigation a')).toHaveText(['Dashboard','Nodes','Executors','Applications','Sessions','Volumes','Settings']);
   expect((await page.request.get('/dashboard')).status()).toBe(404);
   expect((await page.request.get('/console')).status()).toBe(404);
   await page.getByRole('link',{name:'Applications',exact:true}).click();
@@ -336,8 +340,30 @@ const productionInventory = {
   applications:[app('production-service')],
   nodes:[{...inventory.nodes[0],metadata:{name:'prod-worker',namespace:'production-ns'},spec:{...inventory.nodes[0].spec,clusterRef:'production-1',address:'192.168.3.20',shims:['cri'],maxExecutors:24},status:{...inventory.nodes[0].status,capacity:{gpu:2,cpu:24,memory:64*1024**3},hostname:'prod-worker'}}],
   sessions:[{...inventory.sessions[0],metadata:{id:'prod-session'}}],
+  volumes:[],
 };
 const multiple = {connections:[{...connection,namespace:'training-ns'},production],inventories:{production:productionInventory},taskPrefix:true};
+
+test('Volumes shows the selected Flame inventory and paginates its records',async({page})=>{
+  await fixture(page,multiple);await page.goto('/');
+  await page.getByRole('link',{name:'Volumes',exact:true}).click();
+  await expect(page).toHaveURL(/#\/volumes$/);
+  await expect(page.getByRole('heading',{name:'Volumes',level:1})).toBeVisible();
+  await expect(page.getByLabel('Filter by status')).toBeHidden();
+  const volume = page.getByRole('button',{name:'training-data',exact:true});
+  await expect(page.getByRole('row').filter({has:volume}).getByRole('cell')).toHaveText(['training-data','Ready','nfs','2 GiB','Read-only']);
+  await volume.click();
+  await expect(page.getByRole('dialog',{name:'training-data'}).locator('dd')).toHaveText(['volume-1','nfs','nfs-plugin','2 GiB','1 GiB','Read-only']);
+  await page.getByRole('button',{name:'Close details'}).click();
+  await page.getByRole('button',{name:'Next →',exact:true}).click();
+  const pending = page.getByRole('row').filter({has:page.getByRole('button',{name:'sample-11',exact:true})});
+  await expect(pending.getByRole('cell')).toHaveText(['sample-11','Provisioning','none','—','Read/write']);
+  await page.getByRole('combobox',{name:'Cluster',exact:true}).selectOption('production');
+  await expect(page.getByRole('heading',{name:'No volumes yet',exact:true})).toBeVisible();
+  await expect(page.locator('#page-number')).toHaveText('Page 1 of 1');
+  await expect(pending).toHaveCount(0);
+});
+
 function deferred() {
   let resolve;
   const promise=new Promise(done=>{resolve=done});

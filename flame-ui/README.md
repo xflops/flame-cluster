@@ -6,7 +6,7 @@ The root URL `/` opens the first configured Flame's Dashboard
 Switching clusters preserves the resource view while clearing pages, filters,
 drawers, pending requests, and credentials from the previous Flame.
 
-Navigation is Dashboard, Nodes, Executors, Applications, Sessions, Settings.
+Navigation is Dashboard, Nodes, Executors, Applications, Sessions, Volumes, Settings.
 Dashboard reads the complete selected cluster node inventory in bounded pages.
 Overview shows a circular Ready/not-ready node chart alongside the reported GPU,
 CPU, and memory capacity totals. The Current usage section below it summarizes
@@ -33,6 +33,10 @@ Events appear newest first with time, code, and message. The drawer loads
 session information and events from the session detail endpoint. Task navigation
 uses the separate paginated task list.
 
+Volumes lists Flame-managed storage for the selected cluster, with the
+lifecycle state, driver, reported capacity, and access mode. Volume details
+include the driver name when applicable and the requested capacity when set.
+
 Settings separates full session-manager configuration, the client download,
 and node enrollment into three cards. The configuration card displays
 `flame-cluster.yaml` as pretty-printed JSON when connection configuration or a
@@ -48,7 +52,7 @@ produce a copyable command.
 The browser first reads `/api/connections`, then scopes reads, session actions,
 and task pages to `/api/connections/{id}/...`. The management service reads Nodes
 from namespaced FlameWorkers filtered to the selected Flame. Applications,
-sessions, tasks, and executors come from that Flame's configured FLM. See
+sessions, tasks, executors, and volumes come from that Flame's configured FLM. See
 [backend configuration](../flame-cluster/README.md).
 
 The UI calls the namespace-backed identity **Cluster** and keeps Kubernetes

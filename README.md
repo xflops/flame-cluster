@@ -12,7 +12,7 @@ configurable, and worker-network isolation remains an SRE responsibility.
 | `flame-api` | Own FlameCluster/FlameWorker definitions, validation, and CRD generation. |
 | [flame-operator](flame-operator/README.md) | Reconcile Flame session-manager storage, services, certificates and gateway routes. |
 | [flmlet](flmlet/README.md) | Install FEM through upstream Flame setup, configure it, and reconcile host services. |
-| [flame-cluster](flame-cluster/README.md) | List namespaced FlameWorkers as Nodes; read applications, sessions, executors and tasks from the selected FLM; forward session actions. |
+| [flame-cluster](flame-cluster/README.md) | List namespaced FlameWorkers as Nodes, read applications, sessions, executors, tasks and volumes from the selected FLM, and forward session actions. |
 | [flame-ui](flame-ui/README.md) | Serve the Flame console at `/`. |
 
 There is no platform operator, logical manager, Terraform, Ansible,
@@ -87,8 +87,13 @@ The selector shows namespaces only and opens the first configured Flame by
 default; it has no All clusters option or cross-cluster summary. `/` opens that
 cluster's Dashboard with node readiness and reported capacity totals. A separate
 section shows current cluster CPU, memory, and GPU usage. Navigation is
-Dashboard → Nodes → Executors → Applications → Sessions → Settings, with Compact
+Dashboard → Nodes → Executors → Applications → Sessions → Volumes → Settings, with Compact
 density throughout.
+
+Enable NFS volumes for a Flame with `flames[].volumes.driver: nfs`. Helm configures the
+Controller alongside Session Manager, and flmlet runs the matching Node driver
+on enrolled Linux workers with Docker. See [Volume setup](docs/deployment.md#volumes)
+for runtime and NFS export requirements.
 
 The generated `flame.yaml` client credential lasts one year, with renewal 30 days
 before expiry. Exported copies need a separate refresh. Node join tokens keep
@@ -117,6 +122,8 @@ binaries once, then downloads those artifacts into a disposable Kind cluster
 for E2E. E2E installs through `setup.sh`, including a host with systemd. Functional
 checks register a worker with its operator-issued token, execute real tasks through mTLS, verify
 pagination and session actions, and run live browser and `flamepy.app` tests.
+The volume test provisions an NFS export, mounts a Flame volume in a worker
+session, and verifies the volume in the live console before deleting it.
 Successful empty read responses are not execution coverage. CI acts as
 the SRE for its own test dependencies; production charts never install them.
 Only successful main runs publish the tested images, worker binaries, Helm charts

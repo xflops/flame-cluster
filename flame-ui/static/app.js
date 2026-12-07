@@ -5,6 +5,7 @@ const paths = {
   settings: '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
   applications: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   sessions: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  volumes: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   nodes: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5"/>',
   executors: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><path d="m10 10 4 2-4 2z"/>',
 };
@@ -83,7 +84,7 @@ function restorePage() {
   } else delete state.pages[state.view];
 }
 const badge = label => {
-  const tone = ['Ready', 'Enabled', 'Succeeded', 'Applied'].includes(label) ? 'green' : ['Open', 'Running', 'Bound'].includes(label) ? 'blue' : ['Pending', 'Binding', 'Suspending', 'Releasing', 'Deferred', 'Reconciling', 'Stale'].includes(label) ? 'orange' : ['Failed', 'Not ready'].includes(label) ? 'red' : '';
+  const tone = ['Ready', 'Enabled', 'Succeeded', 'Applied'].includes(label) ? 'green' : ['Open', 'Running', 'Bound'].includes(label) ? 'blue' : ['Pending', 'Binding', 'Suspending', 'Releasing', 'Deferred', 'Reconciling', 'Stale', 'Provisioning'].includes(label) ? 'orange' : ['Failed', 'Not ready'].includes(label) ? 'red' : '';
   return `<span class="badge ${tone}">${e(label)}</span>`;
 };
 const readiness = label => `<span class="readiness" title="${e(label)}" role="img" aria-label="${e(label)}"><span class="ready-circle ${label === 'Ready' ? 'good' : 'bad'}" aria-hidden="true"></span><span>${e(label)}</span></span>`;
@@ -178,6 +179,8 @@ function dashboardContent(nodes) {
   return `<div class="dashboard-summary"><section class="metric" aria-label="Node"><h2>Node</h2><div class="readiness-body"><svg class="readiness-chart" viewBox="0 0 112 112" role="img" aria-label="Nodes: ${ready} ready, ${other} not ready, ${total} total"><circle class="donut-track ${total ? 'has-data' : ''}" cx="56" cy="56" r="43"/><circle class="donut-ready" cx="56" cy="56" r="43" pathLength="100" stroke-dasharray="${percentage} ${100 - percentage}" transform="rotate(-90 56 56)"/><text class="donut-total" x="56" y="54">${total}</text><text class="donut-label" x="56" y="73">nodes</text></svg><div class="readiness-legend"><div><span class="ready-circle good"></span>Ready<strong>${ready}</strong></div><div><span class="ready-circle bad"></span>Not ready<strong>${other}</strong></div></div></div></section>${capacityTotals(nodes)}</div>${resourceUsageSummary(nodes)}`;
 }
 const yesNo = value => value === true ? 'Yes' : value === false ? 'No' : '—';
+const volumeCapacity = value => value == null ? '—' : bytes(value);
+const volumeAccess = row => row.readOnly === true ? 'Read-only' : row.readOnly === false ? 'Read/write' : '—';
 const serviceState = value => typeof value === 'string' && value ? value[0].toUpperCase() + value.slice(1) : value;
 const empty = (title, description, kind = state.view) => `<div class="empty">${icon(kind)}<h3>${e(title)}</h3><p>${e(description)}</p></div>`;
 function table(headers, rows) { return `<div class="table-wrap"><table><thead><tr>${headers.map(header => `<th scope="col">${e(header)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`; }
@@ -281,7 +284,7 @@ function render() {
   $('#content').classList.toggle('settings-grid', settings);
   $('#section-title').textContent = settings ? 'Cluster connection' : dashboard ? 'Overview' : `All ${view.title.toLowerCase()}`;
   $('#row-count').hidden = settings || dashboard;
-  $('.filters').hidden = settings || dashboard;
+  $('.filters').hidden = !view.states.length;
   $('.table-footer').hidden = settings || dashboard;
   const filter = $('#status-filter');
   filter.innerHTML = '<option value="">All states</option>' + view.states.map(s => `<option>${e(s)}</option>`).join('');
@@ -346,6 +349,8 @@ function render() {
     $('#content').innerHTML = table(['Application name', 'Status', 'Runtime', 'Created', 'Command', ''], displayed.map((row, i) => `<tr><td>${resourceLink(row, i, row.spec?.description)}</td><td>${badge(stateOf(row, 'applications'))}</td><td><span class="tag">${shim(row.spec?.shim)}</span></td><td>${date(row.status?.creation_time)}</td><td class="command mono" title="${e(row.spec?.command)}">${e(row.spec?.command)}</td><td class="chevron">›</td></tr>`));
   } else if (state.view === 'sessions') {
     $('#content').innerHTML = table(['Session', 'State', 'Application', 'Task progress', 'Created', 'Actions'], displayed.map((row, i) => `<tr><td>${resourceLink(row, i)}</td><td>${badge(stateOf(row, 'sessions'))}</td><td>${e(row.spec?.application)}</td><td>${sessionProgress(row.status)}</td><td>${date(row.status?.creation_time)}</td><td>${sessionActions(row, i)}</td></tr>`));
+  } else if (state.view === 'volumes') {
+    $('#content').innerHTML = table(['Volume', 'State', 'Driver', 'Capacity', 'Access'], displayed.map((row, i) => `<tr><td>${resourceLink(row, i)}</td><td>${badge(stateOf(row, 'volumes'))}</td><td>${e(row.driver)}</td><td>${volumeCapacity(row.capacity)}</td><td>${volumeAccess(row)}</td></tr>`));
   } else if (state.view === 'nodes') {
     $('#content').innerHTML = table(['Node', 'Status', 'Capacity', 'Address', 'Runtime', 'Executor limit', 'Heartbeat'], displayed.map((row, i) =>
       `<tr><td>${resourceLink(row, i, row.status?.hostname !== nameOf(row) ? row.status?.hostname : undefined)}</td><td>${readiness(stateOf(row, 'nodes'))}</td><td>${nodeCapacity(row)}</td><td>${e(row.spec?.address)}</td><td>${e(workerRuntimes(row))}</td><td>${e(row.spec?.maxExecutors)}</td><td>${date(row.status?.lastHeartbeatTime)}</td></tr>`
@@ -450,6 +455,8 @@ function openDetails(row) {
     if (!row.status || !Object.keys(row.status).length) detail += '<p class="detail-note">Worker status has not been reported yet.</p>';
   } else if (state.view === 'executors') {
     detail += properties([['Node', row.spec?.node], ['Application', row.spec?.application], ['Session', row.status?.session_id], ['Runtime', shim(row.spec?.shim)], ['CPU request', n(row.spec?.resreq?.cpu)], ['Memory request', bytes(row.spec?.resreq?.memory)], ['GPU request', n(row.spec?.resreq?.gpu)]]);
+  } else if (state.view === 'volumes') {
+    detail += properties([['ID', row.id], ['Driver', row.driver], ['Driver name', row.driverName], ['Capacity', volumeCapacity(row.capacity)], ['Requested capacity', volumeCapacity(row.requestedCapacity)], ['Access', volumeAccess(row)]]);
   } else {
     detail = `<p id="session-note" role="status" hidden></p><div id="session-summary"></div><div class="drawer-section"><h3>Tasks</h3><button class="button small" id="refresh-session">Refresh details</button></div><p id="tasks-note" role="status" hidden></p><div id="tasks"></div><section aria-label="Session events"><div class="drawer-section"><h3>Events</h3></div><div id="events"></div></section>`;
   }

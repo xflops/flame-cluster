@@ -16,6 +16,7 @@ use std::{
 pub mod host;
 mod pci;
 pub mod usage;
+mod volume_node;
 
 pub const FEM: &str = "flame-executor-manager.service";
 pub const FOC: &str = "flame-object-cache.service";
@@ -98,6 +99,13 @@ impl Settings {
     }
     fn drop_in_path(&self, unit: &str) -> PathBuf {
         self.systemd_dir.join(format!("{unit}.d/flmlet.conf"))
+    }
+    fn managed_unit_path(&self, unit: &str) -> PathBuf {
+        if unit == volume_node::SERVICE {
+            self.unit_path(unit)
+        } else {
+            self.drop_in_path(unit)
+        }
     }
     fn conf(&self, name: &str) -> PathBuf {
         self.prefix.join("conf").join(name)
@@ -234,13 +242,26 @@ pub fn desired(
     let prefix = settings.prefix.to_string_lossy();
     // Engine FlameTlsYaml requires both server identity fields to be present,
     // but FEM's client_tls_config reads only ca_file. Never distribute server keys.
-    let configuration = serde_yaml::to_string(&json!({
+    let mut configuration = json!({
         "cluster":{"name":cluster.name_any(),"endpoint":frontend,"resreq":cluster.spec.resource_request,
             "tls":{"ca_file":ca_path,"cert_file":"","key_file":""},
             "policies":cluster.spec.policies,"storage":format!("fs://{prefix}/data"),
             "executors":{"shims":spec.shims},"limits":{"node":{"max_executors":spec.max_executors}}},
         "cache":{"endpoint":cache,"advertise":cache,"storage":format!("{prefix}/data/objects"),"pool":{"size":"64M","policy":"lru"}}
-    }))?;
+    });
+    let mut units = BTreeMap::new();
+    if let Some(volumes) = &cluster.spec.volumes {
+        let endpoints = json!({(volumes.driver.name()): format!("unix://{}", volume_node::SOCKET)});
+        configuration["cluster"]["executors"]["volumes"] = endpoints.clone();
+        if spec.manage_object_cache {
+            configuration["cache"]["volumes"] = endpoints;
+        }
+        units.insert(
+            volume_node::SERVICE.into(),
+            volume_node::unit(settings, &volumes.image)?,
+        );
+    }
+    let configuration = serde_yaml::to_string(&configuration)?;
     let client = serde_yaml::to_string(
         &json!({"current-context":"flmlet", "contexts":[{"name":"flmlet",
         "cluster":{"endpoint":frontend,"tls":{"ca_file":ca_path}},"cache":{"endpoint":cache}}]}),
@@ -278,10 +299,22 @@ pub fn desired(
             settings.header() + &environment,
         ),
     ]);
-    let mut units = BTreeMap::new();
     for (unit, binary) in [(FEM, "flame-executor-manager"), (FOC, "flame-object-cache")] {
+        let mut volume_dependency = String::new();
+        let mut volume_environment = String::new();
+        if cluster.spec.volumes.is_some() && (unit == FEM || spec.manage_object_cache) {
+            volume_dependency = format!(
+                "[Unit]\nWants={}\nAfter={}\n",
+                volume_node::SERVICE,
+                volume_node::SERVICE
+            );
+            volume_environment = format!(
+                "Environment=FLAME_VOLUME_ROOT={}\n",
+                volume_node::VOLUME_ROOT
+            );
+        }
         let contents = format!(
-            "{}[Service]\nEnvironmentFile={}\nWorkingDirectory={}\nExecStart=\nExecStart={} --config {}\nStandardOutput=append:{}\nStandardError=append:{}\n",
+            "{}{volume_dependency}[Service]\n{volume_environment}EnvironmentFile={}\nWorkingDirectory={}\nExecStart=\nExecStart={} --config {}\nStandardOutput=append:{}\nStandardError=append:{}\n",
             settings.header(),
             systemd_value(&settings.conf("flmlet.env"), SystemdPath::Directive)?,
             systemd_value(&settings.prefix, SystemdPath::Directive)?,
@@ -379,29 +412,36 @@ fn ensure_active(host: &mut impl Host, unit: &str) -> Result<HostServiceStatus> 
 /// Stop only the local worker's units. Foreign services/configuration are retained.
 fn owns_unit(host: &mut impl Host, settings: &Settings, unit: &str) -> Result<bool> {
     Ok(host
-        .read(&settings.drop_in_path(unit))?
+        .read(&settings.managed_unit_path(unit))?
         .is_some_and(|bytes| settings.owns(&bytes))
-        || host
-            .read(&settings.unit_path(unit))?
-            .is_some_and(|bytes| settings.owns(&bytes)))
+        || (unit != volume_node::SERVICE
+            && host
+                .read(&settings.unit_path(unit))?
+                .is_some_and(|bytes| settings.owns(&bytes))))
+}
+
+fn stop_service(host: &mut impl Host, unit: &str) -> Result<bool> {
+    let mut changed = false;
+    let state = service(host, unit);
+    if !matches!(state.active_state.as_str(), "inactive" | "failed") {
+        systemctl(host, &["stop", unit])?;
+        changed = true;
+    }
+    if command(host, Path::new("systemctl"), &["is-enabled", unit])?.success {
+        systemctl(host, &["disable", unit])?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 pub fn stop_owned(host: &mut impl Host, settings: &Settings) -> Result<bool> {
     settings.validate()?;
     let mut changed = false;
     let mut owned = false;
-    for unit in [FEM, FOC] {
+    for unit in [FEM, FOC, volume_node::SERVICE] {
         if owns_unit(host, settings, unit)? {
             owned = true;
-            let state = service(host, unit);
-            if !matches!(state.active_state.as_str(), "inactive" | "failed") {
-                systemctl(host, &["stop", unit])?;
-                changed = true;
-            }
-            if command(host, Path::new("systemctl"), &["is-enabled", unit])?.success {
-                systemctl(host, &["disable", unit])?;
-                changed = true;
-            }
+            changed |= stop_service(host, unit)?;
         }
     }
     let applied = settings.conf("flmlet-applied-hash");
@@ -719,6 +759,13 @@ fn validate_host(
     worker: &FlameWorker,
     desired: &Desired,
 ) -> Result<Option<String>> {
+    if desired.units.contains_key(volume_node::SERVICE) {
+        for tool in volume_node::HOST_TOOLS {
+            if !host.executable(Path::new(tool)) {
+                return Err(Error::Invalid(format!("Volume node requires {tool}")));
+            }
+        }
+    }
     let recovering = bootstrap_recovery(host, settings, worker, desired)?;
     let legacy_owned = host
         .read(&settings.unit_path(FEM))?
@@ -742,6 +789,15 @@ fn validate_host(
                     path.display()
                 )));
             }
+        }
+        if unit == volume_node::SERVICE {
+            if host
+                .read(&settings.unit_path(unit))?
+                .is_some_and(|bytes| !settings.owns(&bytes))
+            {
+                return Err(Error::Invalid(format!("refusing foreign unit {unit}")));
+            }
+            continue;
         }
         let drop_in = host.read(&settings.drop_in_path(unit))?;
         if drop_in.as_ref().is_some_and(|bytes| !settings.owns(bytes)) && !settings.adopt_existing {
@@ -899,7 +955,7 @@ fn write_desired(
         }
     }
     for (unit, contents) in &desired.units {
-        let path = settings.drop_in_path(unit);
+        let path = settings.managed_unit_path(unit);
         if force || host.read(&path)?.as_deref() != Some(contents.as_bytes()) {
             host.write_atomic(&path, contents.as_bytes(), 0o644)?;
             changed = true;
@@ -923,18 +979,28 @@ fn apply_configuration(
         )?)
     );
     let applied = settings.conf("flmlet-applied-hash");
+    let volume_node_requested = desired.units.contains_key(volume_node::SERVICE);
     let mut changed = host.read(&applied)?.as_deref() != Some(hash.as_bytes());
     changed |= write_desired(host, settings, desired, installed)?;
     disable_unrequested_cache(host, settings, worker)?;
     if changed {
         systemctl(host, &["daemon-reload"])?;
-        for unit in [worker.spec.manage_object_cache.then_some(FOC), Some(FEM)]
-            .into_iter()
-            .flatten()
+        for unit in [
+            volume_node_requested.then_some(volume_node::SERVICE),
+            worker.spec.manage_object_cache.then_some(FOC),
+            Some(FEM),
+        ]
+        .into_iter()
+        .flatten()
         {
             systemctl(host, &["enable", unit])?;
             systemctl(host, &["restart", unit])?;
         }
+    }
+    if !volume_node_requested && owns_unit(host, settings, volume_node::SERVICE)? {
+        changed |= stop_service(host, volume_node::SERVICE)?;
+    }
+    if changed {
         host.write_atomic(&applied, hash.as_bytes(), 0o600)?;
     }
     let marker = settings.conf("flmlet/bootstrap.json");
@@ -1052,6 +1118,11 @@ pub fn reconcile(host: &mut impl Host, settings: &Settings, input: Input<'_>) ->
         version.as_deref(),
         installed,
     )?;
+    let volume_node = if desired.units.contains_key(volume_node::SERVICE) {
+        Some(ensure_active(host, volume_node::SERVICE)?)
+    } else {
+        None
+    };
     let object_cache = if worker.spec.manage_object_cache {
         Some(ensure_active(host, FOC)?)
     } else {
@@ -1067,6 +1138,9 @@ pub fn reconcile(host: &mut impl Host, settings: &Settings, input: Input<'_>) ->
     );
     let cache_ready = host.tcp_ready(address);
     let services_active = fem.active_state == "active"
+        && volume_node
+            .as_ref()
+            .is_none_or(|status| status.active_state == "active")
         && object_cache
             .as_ref()
             .is_none_or(|status| status.active_state == "active");

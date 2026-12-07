@@ -4,7 +4,7 @@ import { parseRoute, views, stateOf, bytes, escapeHtml } from '../static/model.j
 
 test('routes expose Flame resources and settings with dashboard as the default', () => {
   for (const view of Object.keys(views)) assert.equal(parseRoute(`#/${view}`), view);
-  assert.deepEqual(Object.keys(views), ['dashboard', 'nodes', 'executors', 'applications', 'sessions', 'settings']);
+  assert.deepEqual(Object.keys(views), ['dashboard', 'nodes', 'executors', 'applications', 'sessions', 'volumes', 'settings']);
   for (const hash of ['', '#/clusters/example/nodes', '#/unknown', '#/sessions/tasks']) assert.equal(parseRoute(hash), 'dashboard');
 });
 test('state labels retain unknown and missing upstream status', () => {

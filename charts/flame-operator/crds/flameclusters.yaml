@@ -149,6 +149,21 @@ spec:
                 default: latest
                 description: SRE-selected release. Controllers never poll for a newer image or release.
                 type: string
+              volumes:
+                description: Enable the volume controller and the corresponding worker node driver.
+                nullable: true
+                properties:
+                  driver:
+                    default: nfs
+                    description: Driver used to provision and mount volumes.
+                    enum:
+                    - nfs
+                    type: string
+                  image:
+                    default: registry.k8s.io/sig-storage/nfsplugin:v4.11.0@sha256:ce5b5ccd5eb099dfa2271f771c2dbcb7b51e0670e03a535834855521a2adc791
+                    description: Driver image shared by the controller and worker nodes.
+                    type: string
+                type: object
             required:
             - gateway
             type: object

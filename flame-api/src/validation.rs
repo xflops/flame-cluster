@@ -31,6 +31,23 @@ pub fn cache_endpoint(endpoint: &CacheEndpoint) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Reject image values that could be interpreted as options or systemd substitutions.
+pub fn volume_image(value: &str) -> Result<(), ValidationError> {
+    let image_start = value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || value.starts_with('[');
+    if !image_start
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-[]".contains(&byte))
+    {
+        return Err(invalid("volumes.image must be an OCI image reference"));
+    }
+    Ok(())
+}
+
 /// The bare-metal protocol connects to the next port for worker backend traffic.
 pub fn frontend_endpoint(value: &str) -> Result<SocketAddrV4, ValidationError> {
     let endpoint = value

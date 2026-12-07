@@ -269,6 +269,14 @@ g1zISSW8rB/U0r/eVACkG61eFA32+k/RYk4hS2f5zLFHH/v6Pw==
 fn cluster() -> FlameCluster {
     serde_json::from_value(json!({"metadata":{"name":"flame","namespace":"flame-system"},"status":{"observedGeneration":1,"controlPlaneCa":PUBLIC_CA},"spec":{"version":"v0.8.0","endpoint":"192.168.3.1:30080","resourceRequest":"cpu=1,mem=128m","gateway":{"hostname":"flame.example.test"}}})).unwrap()
 }
+fn volume_cluster() -> FlameCluster {
+    let mut cluster = cluster();
+    cluster.spec.volumes = Some(serde_json::from_value(json!({})).unwrap());
+    cluster
+}
+
+const VOLUME_NODE: &str = "flame-volume-node.service";
+
 fn run(
     host: &mut FakeHost,
     settings: &Settings,
@@ -305,6 +313,106 @@ fn desired_yaml_and_units_use_lan_endpoint_explicit_python_and_worker_settings()
     }
     assert!(desired.units[FEM].contains("ExecStart=\"/srv/flame/bin/flame-executor-manager\" --config \"/srv/flame/conf/flame-cluster.yaml\""));
     assert!(desired.units.contains_key(FOC));
+}
+
+#[test]
+fn volume_node_uses_a_private_socket_and_shared_host_publication_paths() {
+    let settings = settings();
+    let cluster = volume_cluster();
+    for manage_cache in [true, false] {
+        let mut worker = worker();
+        worker.spec.manage_object_cache = manage_cache;
+        let desired = desired(&settings, &worker, &cluster).unwrap();
+        let config: Value =
+            serde_yaml::from_str(&desired.files[&settings.prefix.join("conf/flame-cluster.yaml")])
+                .unwrap();
+        let endpoint = json!("unix:///run/flame-volume-node/node.sock");
+        assert_eq!(config["cluster"]["executors"]["volumes"]["nfs"], endpoint);
+        assert_eq!(
+            config["cache"]["volumes"]["nfs"],
+            if manage_cache { endpoint } else { Value::Null }
+        );
+        assert!(desired.units[VOLUME_NODE].contains(
+            "src=/var/lib/flame-volume-node,dst=/var/lib/flame-volume-node,bind-propagation=rshared"
+        ));
+        assert!(desired.units[VOLUME_NODE].contains("RuntimeDirectoryMode=0700"));
+        assert!(desired.units[VOLUME_NODE].contains(" --endpoint=unix:///volume-driver/node.sock"));
+        assert!(desired.units[FEM].contains("After=flame-volume-node.service"));
+        assert!(desired.units[FEM].contains("FLAME_VOLUME_ROOT=/var/lib/flame-volume-node"));
+        assert_eq!(
+            desired.units[FOC].contains("After=flame-volume-node.service"),
+            manage_cache
+        );
+    }
+}
+
+#[test]
+fn volume_node_starts_before_consumers_recovers_and_stops_when_unrequested() {
+    let mut host = FakeHost::healthy();
+    let settings = settings();
+    let worker = worker();
+    let enabled = volume_cluster();
+    assert!(run(&mut host, &settings, &worker, &enabled).unwrap().ready);
+    let restarted: Vec<_> = host
+        .mutations()
+        .into_iter()
+        .filter(|call| call.get(1).is_some_and(|verb| verb == "restart"))
+        .map(|call| call[2].as_str())
+        .collect();
+    assert_eq!(restarted, [VOLUME_NODE, FOC, FEM]);
+    assert!(
+        host.files
+            .contains_key(&settings.systemd_dir.join(VOLUME_NODE))
+    );
+
+    host.active.remove(VOLUME_NODE);
+    host.calls.clear();
+    assert!(run(&mut host, &settings, &worker, &enabled).unwrap().ready);
+    assert_eq!(host.mutations(), [vec!["systemctl", "start", VOLUME_NODE]]);
+
+    host.calls.clear();
+    assert!(
+        run(&mut host, &settings, &worker, &cluster())
+            .unwrap()
+            .ready
+    );
+    assert!(!host.active.contains(VOLUME_NODE) && !host.enabled.contains(VOLUME_NODE));
+    assert!(host.active.contains(FEM) && host.active.contains(FOC));
+    let config: Value =
+        serde_yaml::from_slice(&host.files[&settings.prefix.join("conf/flame-cluster.yaml")])
+            .unwrap();
+    assert!(config["cluster"]["executors"].get("volumes").is_none());
+}
+
+#[test]
+fn volume_node_requires_docker_and_preserves_a_foreign_service() {
+    let mut host = FakeHost::healthy();
+    let settings = settings();
+    let worker = worker();
+    let enabled = volume_cluster();
+    host.missing.insert("/usr/bin/docker".into());
+    assert!(
+        run(&mut host, &settings, &worker, &enabled)
+            .unwrap_err()
+            .to_string()
+            .contains("Volume node requires /usr/bin/docker")
+    );
+    assert!(host.writes.is_empty() && host.mutations().is_empty());
+
+    host.missing.remove(Path::new("/usr/bin/docker"));
+    host.files.insert(
+        settings.systemd_dir.join(VOLUME_NODE),
+        b"foreign service".to_vec(),
+    );
+    host.active.insert(VOLUME_NODE.into());
+    assert!(
+        run(&mut host, &settings, &worker, &enabled)
+            .unwrap_err()
+            .to_string()
+            .contains("refusing foreign unit")
+    );
+    reconcile(&mut host, &settings, Input::Missing).unwrap();
+    assert!(host.active.contains(VOLUME_NODE));
 }
 #[test]
 fn fem_configuration_uses_both_default_shims_and_preserves_explicit_overrides() {

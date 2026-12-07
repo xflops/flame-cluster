@@ -5,6 +5,7 @@ set -euo pipefail
 runtime="${RUNNER_TEMP:-/tmp}/flame-ci"
 mkdir -p "$runtime"
 kind create cluster --name flame-ci --wait 120s
+bash ci/nfs-volume-fixture.sh setup "$runtime"
 gzip -dc "$E2E_ARTIFACTS/flame-images-amd64.tar.gz" > "$runtime/images.tar"
 kind load image-archive "$runtime/images.tar" --name flame-ci
 rm "$runtime/images.tar"
@@ -24,6 +25,7 @@ flames:
   - name: flame
     storageClass: standard
     endpoint: $node_ip:30080
+    volumes: {driver: nfs}
   - name: flame
     storageClass: standard
     endpointHost: $node_ip
@@ -43,6 +45,12 @@ sh setup.sh --artifacts-dir "$E2E_ARTIFACTS" --hostname flame.e2e.test \
   --kubernetes-endpoint "https://$node_ip:6443"
 kubectl -n flame-1 wait flamecluster/flame-1 --for=condition=Ready --timeout=10m
 kubectl -n flame-2 wait flamecluster/flame-2 --for=condition=Ready --timeout=10m
+# Require the controller only in the volume-enabled Flame.
+for index in 1 2; do
+  kubectl -n "flame-$index" get deployment "flame-$index-session-manager" -o json \
+    | jq -e --argjson index "$index" '
+        any(.spec.template.spec.containers[]; .name=="volume-controller") == ($index==1)' >/dev/null
+done
 # Envoy exposes matching listener/Service/NodePorts on every routable node.
 envoy_selector='gateway.envoyproxy.io/owning-gateway-name=flame-1-gateway,gateway.envoyproxy.io/owning-gateway-namespace=flame-1'
 kubectl -n envoy-gateway-system get services -l "$envoy_selector" -o json > "$runtime/envoy-services.json"

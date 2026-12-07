@@ -13,6 +13,6 @@ python3 charts/flame-cluster/tests/test_render.py
 helm lint charts/flame-cluster --set 'flames[0].gateway.hostname=flame.example.test'
 for script in ci/*.sh; do bash -n "$script"; done
 
-python3 -m py_compile ci/flamepy-app.py
+python3 -m py_compile ci/flamepy-app.py ci/volumes.py
 python3 ci/tests/test_setup.py
 python3 ci/tests/test_publish_release.py

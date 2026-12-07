@@ -64,6 +64,9 @@ flames:
       limits: {cpu: "4", memory: 8Gi}
     nodeSelector: {}
     cacheEndpoints: []
+    # Set driver: nfs to install the volume controller and enable mounts on workers.
+    # Optionally set image to override the default NFS driver image.
+    volumes: null
     gateway:
       hostname: ""
       sessionPort: null # Defaults to 30443 + index * 10.

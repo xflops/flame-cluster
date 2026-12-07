@@ -227,6 +227,38 @@ impl frontend_server::Frontend for Flame {
     ) -> Result<GrpcResponse<ExecutorList>, Status> {
         Err(Status::unavailable("SYNTHETIC_SECRET_EXECUTORS"))
     }
+    async fn list_volumes(
+        &self,
+        request: GrpcRequest<ListVolumesRequest>,
+    ) -> Result<GrpcResponse<VolumeList>, Status> {
+        let mut paging = request.into_inner().paging.unwrap();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("volumes:{}:{}", paging.number, paging.limit));
+        match self.name_prefix.as_str() {
+            "legacy" => return Err(Status::unimplemented("missing RPC")),
+            "offline" => return Err(Status::unavailable("PRIVATE_VOLUME_FAILURE")),
+            "invalid" => return Ok(GrpcResponse::new(VolumeList::default())),
+            _ => {}
+        }
+        paging.total = Some(9);
+        Ok(GrpcResponse::new(VolumeList {
+            volumes: vec![Volume {
+                id: format!("{}-id", self.name_prefix),
+                attributes: Some(VolumeAttributes {
+                    name: format!("{}-volume", self.name_prefix),
+                    driver: "nfs".into(),
+                    capacity_bytes: Some(2048),
+                    read_only: true,
+                }),
+                state: VolumeState::Ready as i32,
+                driver_name: Some("nfs-plugin".into()),
+                capacity_bytes: Some(4096),
+            }],
+            paging: Some(paging),
+        }))
+    }
     async fn list_tasks(
         &self,
         request: GrpcRequest<ListTasksRequest>,
@@ -322,6 +354,72 @@ async fn get(app: Router, uri: &str) -> (StatusCode, Value) {
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+#[tokio::test]
+async fn volumes_use_one_native_page_on_the_selected_flame_and_expose_only_inventory() {
+    let mut connections = vec![];
+    let mut fixtures = vec![];
+    for id in ["first", "second", "legacy", "offline", "invalid"] {
+        let service = Flame {
+            name_prefix: id.into(),
+            ..Default::default()
+        };
+        let calls = service.calls.clone();
+        let (state, stop) = frontend(service).await;
+        connections.push((id.into(), state));
+        fixtures.push((calls, stop));
+    }
+    let app = fleet_router(connections).unwrap();
+    for id in ["first", "second"] {
+        let (status, body) = get(
+            app.clone(),
+            &format!("/api/connections/{id}/volumes?page=2&pageSize=3"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["page"], 2);
+        assert_eq!(body["pageSize"], 3);
+        assert_eq!(body["total"], 9);
+        assert_eq!(body["hasNext"], true);
+        assert_eq!(
+            body["items"],
+            json!([{"id":format!("{id}-id"),"name":format!("{id}-volume"),
+                "state":"Ready","driver":"nfs","driverName":"nfs-plugin",
+                "capacity":4096,"requestedCapacity":2048,"readOnly":true}])
+        );
+    }
+    let (status, legacy) = get(app.clone(), "/api/connections/legacy/volumes").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["items"], json!([]));
+    assert_eq!(legacy["total"], 0);
+    assert_eq!(legacy["hasNext"], false);
+    for id in ["offline", "invalid"] {
+        let (status, body) = get(app.clone(), &format!("/api/connections/{id}/volumes")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body, json!({"error":"Flame upstream request failed"}));
+    }
+    for query in ["page=0", "state=Ready", "search=nfs"] {
+        assert_eq!(
+            get(
+                app.clone(),
+                &format!("/api/connections/second/volumes?{query}")
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(get(app, "/api/volumes").await.0, StatusCode::NOT_FOUND);
+    for (index, (calls, stop)) in fixtures.into_iter().enumerate() {
+        let expected = if index < 2 {
+            "volumes:2:3"
+        } else {
+            "volumes:1:12"
+        };
+        assert_eq!(*calls.lock().unwrap(), [expected]);
+        let _ = stop.send(());
+    }
 }
 
 #[tokio::test]

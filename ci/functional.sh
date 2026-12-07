@@ -191,6 +191,15 @@ grep -Eq 'Failed:[[:space:]]+0' "$runtime/executor-probe.log"
 # Real SDK App/cache execution, not local mocks or successful empty reads.
 bash ci/test-flamepy.sh "$runtime"
 
+# Use the same SDK build to provision, mount, list, and delete a real NFS volume.
+mapfile -t nfs < "$runtime/nfs-fixture.txt"
+docker cp ci/volumes.py "$worker:/tmp/flame-ci-volumes.py"
+timeout 340 env -u FLAME_ENDPOINT -u FLAME_CACHE_ENDPOINT -u FLAME_CA_FILE -u FLAME_CERT_FILE -u FLAME_KEY_FILE -u PYTHONPATH -u GH_TOKEN -u GITHUB_TOKEN \
+  PYTHONUNBUFFERED=1 "$runtime/flamepy-venv/bin/python" ci/volumes.py \
+  --worker "$worker" --nfs-server "${nfs[0]}" --nfs-share "${nfs[2]}" --export-dir "${nfs[2]}" \
+  --endpoint "https://$node_ip:30080" --ca-file "$runtime/control-plane-ca.crt" --console "$base" \
+  --results "$runtime/volumes-e2e-results.json" 2>&1 | tee "$runtime/volumes-e2e.log"
+
 # Managed connection state comes from the mounted catalog, not a global endpoint.
 "${management_kube[@]}" get configmap cluster-connections -o json > "$runtime/connections-original.json"
 python3 - "$runtime" <<'PYCONNECTIONS'
@@ -284,6 +293,7 @@ tasks=json.loads((r/'tasks-after-restart.json').read_text())
 flamepy=json.loads((r/'flamepy-app-results.json').read_text())
 flmlet=json.loads((r/'flmlet-results.json').read_text())
 browser=json.loads((r/'live-browser-results.json').read_text())['stats']
+volumes=json.loads((r/'volumes-e2e-results.json').read_text())
 assert flamepy['successful'] and flamepy['testsRun']==3
 result={'coverage':'functional','readyWorkers':nodes['total'],'completedTasks':len(tasks['items']),
         'taskStates':[task['status']['state'] for task in tasks['items']],
@@ -294,13 +304,14 @@ result={'coverage':'functional','readyWorkers':nodes['total'],'completedTasks':l
         'upstreamFailureStatus':502,'persistenceAfterRestart':True,
         'flamepyAppTests':flamepy['testsRun'],'flamepyRemoteResults':flamepy['remoteCalls'],
         'flamepyChainedResult':flamepy['chainedResult'],'flamepyCounter':flamepy['counter']['result'],
-        'hostWorker':flmlet}
+        'hostWorker':flmlet,'volumes':volumes}
 (r/'coverage.json').write_text(json.dumps(result,indent=2)+'\n')
 (r/'coverage.md').write_text('## Functional E2E\n\n'+
     f"- Ready SRE workers: {result['readyWorkers']}\n- Successful workload tasks: {result['completedTasks']}/4\n"+
     '- Native FLM frontend/backend verified server certificates without client certificates and rejected plaintext gRPC.\n'+
     '- Gateway mTLS accepted the generated identity and rejected a CA-only client.\n- Two task pages contain four unique successful records.\n- Four HTTP session actions and three live browser tests passed.\n'+
     f"- Flame App SDK: {flamepy['testsRun']} real tests; chained result {flamepy['chainedResult']}, counter {flamepy['counter']['result']['total']}.\n"+
+    '- The volume controller provisioned an NFS volume, a worker workload wrote to its mount, and the live console listed it only for the selected Flame.\n'+
     '- Unreachable upstream returned 502; Helm upgrade retained the four successful tasks.\n'+
     '- setup.sh joined a systemd host without a pre-existing Worker CR and generated FEM configuration.\n'+
     '- Bootstrap rotation preserved worker processes and credentials; the retired token could not enroll another worker.\n'+

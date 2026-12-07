@@ -64,6 +64,9 @@ pub struct FlameClusterSpec {
     /// Cache endpoints managed outside Kubernetes by SREs.
     #[serde(default)]
     pub cache_endpoints: Vec<CacheEndpoint>,
+    /// Enable the volume controller and the corresponding worker node driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<VolumesConfig>,
     #[serde(default)]
     pub rollout_revision: String,
     #[serde(default = "resource_request")]
@@ -85,6 +88,36 @@ pub struct FlameClusterSpec {
     pub resources: serde_json::Value,
     #[serde(default)]
     pub node_selector: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumesConfig {
+    /// Driver used to provision and mount volumes.
+    #[serde(default)]
+    pub driver: VolumeDriver,
+    /// Driver image shared by the controller and worker nodes.
+    #[serde(default = "nfs_image")]
+    pub image: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeDriver {
+    #[default]
+    Nfs,
+}
+
+impl VolumeDriver {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nfs => "nfs",
+        }
+    }
+}
+
+fn nfs_image() -> String {
+    "registry.k8s.io/sig-storage/nfsplugin:v4.11.0@sha256:ce5b5ccd5eb099dfa2271f771c2dbcb7b51e0670e03a535834855521a2adc791".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]

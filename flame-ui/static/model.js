@@ -4,6 +4,7 @@ export const views = {
   executors: { title: 'Executors', description: 'See where application services are running.', states: ['Unknown', 'Void', 'Idle', 'Binding', 'Bound', 'Unbinding', 'Releasing', 'Released'] },
   applications: { title: 'Applications', description: 'Your services and runtimes, ready for work.', states: ['Enabled', 'Disabled'] },
   sessions: { title: 'Sessions', description: 'Follow workloads from the queue to completion.', states: ['Open', 'Closed', 'Suspending', 'Suspended'] },
+  volumes: { title: 'Volumes', description: 'Shared storage managed by Flame.', states: [] },
   settings: { title: 'Settings', description: 'Connection settings for your cluster.', states: [] },
 };
 export const taskStates = ['Pending', 'Running', 'Succeeded', 'Failed', 'Cancelled'];
@@ -18,9 +19,13 @@ export function bytes(value) {
   while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
   return `${Number(size.toFixed(size < 10 ? 1 : 0))} ${units[unit]}`;
 }
-export const nameOf = row => row.metadata?.name || row.metadata?.id || 'Unnamed';
+export const nameOf = row => row.metadata?.name || row.metadata?.id || row.name || row.id || 'Unnamed';
 export const idOf = row => row.metadata?.id || row.metadata?.name || '';
-export const stateOf = (row, kind) => kind === 'nodes' ? row.readiness || 'Pending' : row.status ? (kind === 'tasks' ? taskStates : views[kind]?.states)?.[row.status.state] || 'Unknown' : 'Unknown';
+export function stateOf(row, kind) {
+  if (kind === 'nodes') return row.readiness || 'Pending';
+  if (kind === 'volumes') return row.state || 'Unknown';
+  return (kind === 'tasks' ? taskStates : views[kind]?.states)?.[row.status?.state] || 'Unknown';
+}
 export const shim = value => ({ 0: 'Host', 1: 'Wasm', 3: 'CRI' }[value] || 'Unknown');
 export function parseRoute(hash) {
   const view = hash.replace(/^#\/?/, '');

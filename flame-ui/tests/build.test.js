@@ -6,7 +6,7 @@ test('production UI has a bounded single-document payload with no asset waterfal
  const html=await readFile(new URL('../dist/index.html',import.meta.url),'utf8');
  const gzip=await readFile(new URL('../dist/index.html.gz',import.meta.url));
  assert.equal(gunzipSync(gzip).toString(),html);
- assert.ok(gzip.length<25000,`Compressed UI exceeded 25KB: ${gzip.length}`);
+ assert.ok(gzip.length<26000,`Compressed UI exceeded 26KB: ${gzip.length}`);
  assert.doesNotMatch(html,/<script[^>]+src=|<link[^>]+rel="stylesheet"|fonts\.googleapis|fonts\.gstatic/);
  assert.match(html,/data:image\/png;base64,/);
 });

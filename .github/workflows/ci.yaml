@@ -84,7 +84,7 @@ jobs:
   e2e:
     name: E2E test
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -102,6 +102,8 @@ jobs:
           path: .ci-artifacts
       - name: Install test tooling
         run: bash ci/install-tools.sh helm kind
+      - name: Install NFS server
+        run: sudo apt-get update && sudo apt-get install -y nfs-kernel-server
       - uses: actions/setup-node@v6
         with:
           node-version: lts/*
@@ -115,7 +117,7 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
-      - name: Test real tasks, flamepy.app and live console
+      - name: Test real tasks, volumes, flamepy.app and live console
         env:
           E2E_ARTIFACTS: ${{ github.workspace }}/.ci-artifacts
         run: bash ci/e2e.sh
@@ -127,9 +129,10 @@ jobs:
           kubectl -n flame-1 describe flamecluster flame-1 || true
           kubectl -n flame-system logs deployment/flame-operator --tail=150 || true
           kubectl -n flame-system logs deployment/cluster --tail=100 || true
-          kubectl -n flame-1 logs deployment/flame-1-session-manager --tail=100 || true
+          kubectl -n flame-1 logs deployment/flame-1-session-manager --all-containers --tail=100 || true
           kubectl -n flame-1 get flameworker flame-ci-worker -o yaml || true
-          docker exec flame-ci-worker journalctl -u flmlet -u flame-executor-manager -u flame-object-cache --no-pager -n 150 || true
+          docker exec flame-ci-worker journalctl -u flmlet -u flame-executor-manager -u flame-object-cache -u flame-volume-node -u docker --no-pager -n 150 || true
+          sudo journalctl -u nfs-kernel-server --no-pager -n 100 || true
           cat "$RUNNER_TEMP/flame-ci/flmping.log" "$RUNNER_TEMP/flame-ci/executor-probe.log" 2>/dev/null || true
           kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail=100 || true
       - uses: actions/upload-artifact@v7
@@ -146,7 +149,12 @@ jobs:
         if: always()
         run: |
           docker rm --force flame-ci-worker 2>/dev/null || true
-          kind delete cluster --name flame-ci
+          status=0
+          kind delete cluster --name flame-ci || status=$?
+          if [[ -d "$RUNNER_TEMP/flame-ci" ]]; then
+            bash ci/nfs-volume-fixture.sh cleanup "$RUNNER_TEMP/flame-ci" || status=$?
+          fi
+          exit "$status"
   publish:
     name: Publish
     needs: e2e

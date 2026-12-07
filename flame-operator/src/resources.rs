@@ -2,6 +2,9 @@ use crate::{Error, api::*};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
 
+const VOLUME_SOCKET_DIR: &str = "/volume-driver";
+const VOLUME_CONTROLLER_ENDPOINT: &str = "unix:///volume-driver/controller.sock";
+
 pub fn frontend_port(spec: &FlameClusterSpec) -> Result<u16, Error> {
     if !spec.endpoint.is_empty() {
         return Ok(manager_endpoint(&spec.endpoint)?.port());
@@ -45,6 +48,10 @@ pub fn validate_flame(name: &str, spec: &FlameClusterSpec) -> Result<(), Error> 
     frontend_port(spec)?;
     validate_version(&spec.version)?;
     validate_cache_endpoints(&spec.cache_endpoints)?;
+    if let Some(volumes) = &spec.volumes {
+        flame_api::validation::volume_image(&volumes.image)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+    }
     let gateway = &spec.gateway;
     if gateway.hostname.is_empty() || gateway.hostname.contains(['/', ':', ' ', '*']) {
         return Err(invalid(
@@ -129,12 +136,16 @@ pub fn flame_resources(
         .clone()
         .unwrap_or_else(|| format!("{sm}-data"));
     let labels = json!({"app.kubernetes.io/name":"flame","app.kubernetes.io/instance":name,"app.kubernetes.io/component":"session-manager"});
-    let config = serde_yaml::to_string(&json!({
+    let mut config = json!({
         "cluster":{"name":name,"endpoint":format!("https://{sm}:8080"),"tls":{"cert_file":"/etc/flame/control-plane-tls/tls.crt","key_file":"/etc/flame/control-plane-tls/tls.key","ca_file":"/etc/flame/control-plane-tls/ca.crt"},"resreq":spec.resource_request,
             "policies":spec.policies,"storage":"fs:///var/lib/flame/session","schedule_interval":100,
             "executors":{"shims":["host","cri"]},"limits":{"node":{"max_executors":10}}},
         "cache":{"endpoint":format!("grpc://{name}-cache-bootstrap:9090")}
-    }))?;
+    });
+    if let Some(volumes) = &spec.volumes {
+        config["cluster"]["volumes"] = json!({(volumes.driver.name()): VOLUME_CONTROLLER_ENDPOINT});
+    }
+    let config = serde_yaml::to_string(&config)?;
     let mut output = Vec::new();
     if spec.existing_claim.is_none() {
         let mut pvc = object(
@@ -155,22 +166,32 @@ pub fn flame_resources(
         {"name":"frontend","port":8080,"targetPort":"frontend","nodePort":frontend_port,"appProtocol":"kubernetes.io/h2c"},
         {"name":"backend","port":8081,"targetPort":"backend","nodePort":frontend_port+1}
     ]})));
-    output.push(object("apps/v1", "Deployment", &sm, namespace, json!({
-        "replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
-        "template":{"metadata":{"labels":labels,"annotations":{"flame.xflops.io/config-hash":crate::digest(&config)?,"flame.xflops.io/rollout-revision":spec.rollout_revision}},
-            "spec":{"automountServiceAccountToken":false,"nodeSelector":spec.node_selector,
-                "containers":[{"name":"session-manager","image":image,"imagePullPolicy":"Always","workingDir":"/usr/local/flame",
-                    "command":["/usr/local/flame/bin/flame-session-manager"],"args":["--config","/usr/local/flame/conf/flame-cluster.yaml"],
-                    "env":[{"name":"FLAME_HOME","value":"/usr/local/flame"},{"name":"RUST_LOG","value":"info"}],
-                    "resources":spec.resources,"ports":[{"name":"frontend","containerPort":8080},{"name":"backend","containerPort":8081}],
-                    "startupProbe":{"tcpSocket":{"port":"frontend"},"failureThreshold":30,"periodSeconds":2},
-                    "readinessProbe":{"tcpSocket":{"port":"frontend"},"periodSeconds":5},
-                    "livenessProbe":{"tcpSocket":{"port":"frontend"},"periodSeconds":10},
-                    "volumeMounts":[{"name":"config","mountPath":"/usr/local/flame/conf/flame-cluster.yaml","subPath":"flame-cluster.yaml","readOnly":true},
-                        {"name":"data","mountPath":"/var/lib/flame/session","subPath":"session"},{"name":"data","mountPath":"/usr/local/flame/events","subPath":"events"},
-                        {"name":"logs","mountPath":"/usr/local/flame/logs"},{"name":"control-plane-tls","mountPath":"/etc/flame/control-plane-tls","readOnly":true}]}],
-                "volumes":[{"name":"config","configMap":{"name":config_name}},{"name":"data","persistentVolumeClaim":{"claimName":claim}},{"name":"logs","emptyDir":{}},{"name":"control-plane-tls","projected":{"sources":[{"secret":{"name":format!("{name}-control-plane-tls"),"items":[{"key":"tls.crt","path":"tls.crt"},{"key":"tls.key","path":"tls.key"}]}},{"configMap":{"name":spec.gateway.issuer_name,"items":[{"key":"ca.crt","path":"ca.crt"}]}}]}}]}}
-    })));
+    let mut deployment = object(
+        "apps/v1",
+        "Deployment",
+        &sm,
+        namespace,
+        json!({
+            "replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
+            "template":{"metadata":{"labels":labels,"annotations":{"flame.xflops.io/config-hash":crate::digest(&config)?,"flame.xflops.io/rollout-revision":spec.rollout_revision}},
+                "spec":{"automountServiceAccountToken":false,"nodeSelector":spec.node_selector,
+                    "containers":[{"name":"session-manager","image":image,"imagePullPolicy":"Always","workingDir":"/usr/local/flame",
+                        "command":["/usr/local/flame/bin/flame-session-manager"],"args":["--config","/usr/local/flame/conf/flame-cluster.yaml"],
+                        "env":[{"name":"FLAME_HOME","value":"/usr/local/flame"},{"name":"RUST_LOG","value":"info"}],
+                        "resources":spec.resources,"ports":[{"name":"frontend","containerPort":8080},{"name":"backend","containerPort":8081}],
+                        "startupProbe":{"tcpSocket":{"port":"frontend"},"failureThreshold":30,"periodSeconds":2},
+                        "readinessProbe":{"tcpSocket":{"port":"frontend"},"periodSeconds":5},
+                        "livenessProbe":{"tcpSocket":{"port":"frontend"},"periodSeconds":10},
+                        "volumeMounts":[{"name":"config","mountPath":"/usr/local/flame/conf/flame-cluster.yaml","subPath":"flame-cluster.yaml","readOnly":true},
+                            {"name":"data","mountPath":"/var/lib/flame/session","subPath":"session"},{"name":"data","mountPath":"/usr/local/flame/events","subPath":"events"},
+                            {"name":"logs","mountPath":"/usr/local/flame/logs"},{"name":"control-plane-tls","mountPath":"/etc/flame/control-plane-tls","readOnly":true}]}],
+                    "volumes":[{"name":"config","configMap":{"name":config_name}},{"name":"data","persistentVolumeClaim":{"claimName":claim}},{"name":"logs","emptyDir":{}},{"name":"control-plane-tls","projected":{"sources":[{"secret":{"name":format!("{name}-control-plane-tls"),"items":[{"key":"tls.crt","path":"tls.crt"},{"key":"tls.key","path":"tls.key"}]}},{"configMap":{"name":spec.gateway.issuer_name,"items":[{"key":"ca.crt","path":"ca.crt"}]}}]}}]}}
+        }),
+    );
+    if let Some(volumes) = &spec.volumes {
+        add_volume_controller(&mut deployment["spec"]["template"]["spec"], volumes);
+    }
+    output.push(deployment);
     let mut server_certificate = object(
         "cert-manager.io/v1",
         "Certificate",
@@ -287,6 +308,37 @@ pub fn flame_resources(
         }
     }
     Ok(output)
+}
+
+fn add_volume_controller(pod: &mut Value, volumes: &VolumesConfig) {
+    let socket_mount = json!({"name":"volume-socket","mountPath":VOLUME_SOCKET_DIR});
+    pod["containers"][0]["volumeMounts"]
+        .as_array_mut()
+        .expect("session-manager volume mounts")
+        .push(socket_mount.clone());
+    pod["volumes"]
+        .as_array_mut()
+        .expect("session-manager pod volumes")
+        .extend([
+            json!({"name":"volume-socket","emptyDir":{}}),
+            json!({"name":"volume-mounts","emptyDir":{}}),
+        ]);
+    // The controller temporarily mounts NFS shares to create and remove volume directories.
+    // Its Unix socket and working directory are private to the pod.
+    pod["containers"]
+        .as_array_mut()
+        .expect("session-manager pod containers")
+        .push(json!({
+            "name":"volume-controller",
+            "image":volumes.image,
+            "imagePullPolicy":"Always",
+            "args":[format!("--endpoint={VOLUME_CONTROLLER_ENDPOINT}"),"--nodeid=$(NODE_NAME)","--working-mount-dir=/mounts","--default-ondelete-policy=delete"],
+            "env":[{"name":"NODE_NAME","valueFrom":{"fieldRef":{"fieldPath":"spec.nodeName"}}}],
+            "securityContext":{"privileged":true},
+            "resources":{"requests":{"cpu":"10m","memory":"20Mi"},"limits":{"memory":"200Mi"}},
+            "readinessProbe":{"exec":{"command":["/bin/sh","-c","test -S /volume-driver/controller.sock"]},"periodSeconds":5},
+            "volumeMounts":[socket_mount,{"name":"volume-mounts","mountPath":"/mounts"}]
+        }));
 }
 
 fn cache_service(name: &str, namespace: &str) -> Value {

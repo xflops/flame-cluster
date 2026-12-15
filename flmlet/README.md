@@ -108,8 +108,13 @@ Changing `FlameWorker.spec.pythonVersion` reinstalls the selected runtime with
 that Python version before switching service configuration. Flmlet records the
 installed selection privately under `conf/flmlet/installed-python-version`.
 Existing managed installations migrate from their previous `flmlet.env`
-selection; adopted runtimes without a previous selection establish their baseline
-after successful configuration.
+selection only when the requested `flamepy` SDK is present under the prefix's
+`lib` or `lib64` Python site-packages directory. Missing SDK files trigger
+installation, including when an older flmlet changed only the environment.
+Adopted runtimes establish their baseline after verified SDK availability and
+successful configuration. A pending installation retains its worker and path
+ownership when its selected runtime or Python version changes, so retries and
+rollbacks install the current selection before applying configuration.
 
 FLM frontend and backend connections use HTTPS with endpoint-IP certificate
 verification. The operator publishes only its public control-plane CA in

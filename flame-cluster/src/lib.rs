@@ -61,6 +61,7 @@ fn resource_routes() -> Router<AppState> {
 
 fn scoped_resource_routes() -> Router<AppState> {
     resource_routes()
+        .route("/nodes/snapshot", get(nodes::snapshot))
         .route("/sessions/{id}", get(sessions::detail))
         .route("/sessions/{id}/tasks", get(listing::tasks))
         .route("/volumes", get(volumes::list))

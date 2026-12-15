@@ -108,8 +108,7 @@ valid_tag() { printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]
 valid_name() { [ "${#1}" -le 63 ] && printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'; }
 valid_tag "$version" || fail 'invalid release tag'
 valid_tag "$flame_version" || fail 'invalid Flame runtime version'
-image_tag="${image_tag:-$version}"
-valid_tag "$image_tag" || fail 'invalid image tag'
+[ -z "$image_tag" ] || valid_tag "$image_tag" || fail 'invalid image tag'
 valid_name "$namespace" || fail 'invalid namespace'
 valid_name "$cluster" && [ "${#cluster}" -le 32 ] || fail 'cluster name must be a DNS label of at most 32 characters'
 [ -z "$values" ] || [ -f "$values" ] || fail '--values file does not exist'
@@ -129,14 +128,24 @@ if [ -n "$inline_join_token" ]; then
 fi
 unset inline_join_token
 
+fetch_checksums() {
+    # Resolve latest once so all downloads and the management images use the same build.
+    if [ -z "$artifacts" ] && [ "$version" = latest ]; then
+        release_url="$(curl --fail --silent --show-error --location --head --retry 3 --connect-timeout 15 --max-time 60 \
+            --output /dev/null --write-out '%{url_effective}' https://github.com/xflops/flame-cluster/releases/latest)" || fail 'could not resolve the latest release'
+        version="${release_url##*/}"
+        [ "$release_url" = "https://github.com/xflops/flame-cluster/releases/tag/$version" ] && \
+            [ "${#version}" -eq 44 ] && printf '%s\n' "$version" | LC_ALL=C grep -Eq '^sha-[0-9a-f]{40}$' || fail 'latest release is not an immutable sha-* tag'
+    fi
+    fetch SHA256SUMS
+}
 fetch() {
     download_asset="$1"
     if [ -n "$artifacts" ]; then
         [ -f "$artifacts/$download_asset" ] || fail "release artifact is missing: $download_asset"
         cp "$artifacts/$download_asset" "$work/$download_asset"
     else
-        if [ "$version" = latest ]; then base=https://github.com/xflops/flame-cluster/releases/latest/download
-        else base="https://github.com/xflops/flame-cluster/releases/download/$version"; fi
+        base="https://github.com/xflops/flame-cluster/releases/download/$version"
         curl --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 180 "$base/$download_asset" -o "$work/$download_asset" || fail "could not download $download_asset"
     fi
 }
@@ -220,7 +229,8 @@ PY
     for crd in certificates.cert-manager.io clusterissuers.cert-manager.io gateways.gateway.networking.k8s.io backendtlspolicies.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io referencegrants.gateway.networking.k8s.io envoyproxies.gateway.envoyproxy.io clienttrafficpolicies.gateway.envoyproxy.io; do
         kube get crd "$crd" >/dev/null 2>&1 || fail "SRE prerequisite is missing: $crd"
     done
-    fetch SHA256SUMS
+    fetch_checksums
+    image_tag="${image_tag:-$version}"
     fetch flame-cluster-charts.tar.gz
     verify flame-cluster-charts.tar.gz
     extract flame-cluster-charts.tar.gz
@@ -259,6 +269,27 @@ PY_OBJECTS
     [ -z "$endpoint" ] || set -- "$@" --set-string "flames[0].endpoint=$endpoint"
     [ -z "$kubernetes_endpoint" ] || set -- "$@" --set-string "flames[0].kubernetesEndpoint=$kubernetes_endpoint"
     helm_command "$@" > "$work/cluster.yaml"
+    # Decode the built-in Service separately so fresh installs need no Flame CRDs yet.
+    helm_command "$@" --show-only templates/service.yaml > "$work/service.yaml"
+    kube create --dry-run=client --validate=false -f "$work/service.yaml" -o json > "$work/service.json"
+    console_upstream="$(python3 - "$work/service.json" "$namespace" <<'PY_SERVICE'
+import json
+from pathlib import Path
+import re
+import sys
+
+try:
+    service = json.loads(Path(sys.argv[1]).read_text())
+    name = service['metadata']['name']
+    port, = [p['port'] for p in service['spec']['ports'] if p.get('name') == 'http']
+    if (service['kind'] != 'Service' or len(name) > 63 or not re.fullmatch(r'[a-z0-9]([-a-z0-9]*[a-z0-9])?', name)
+            or type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError()
+    print(f'{name}.{sys.argv[2]}.svc:{port}')
+except (ValueError, KeyError, TypeError, AttributeError, OSError):
+    sys.exit('Flame Cluster: invalid rendered management Service or HTTP port')
+PY_SERVICE
+)"
     awk '$1 == "className:" { gsub(/["\047]/,"",$2); print $2 }' "$work/cluster.yaml" | sort -u > "$work/gateway-classes"
     awk '$1 == "issuerName:" { gsub(/["\047]/,"",$2); print $2 }' "$work/cluster.yaml" | sort -u > "$work/issuers"
     [ -s "$work/gateway-classes" ] && [ -s "$work/issuers" ] || fail 'rendered Flame gateway prerequisites are missing'
@@ -273,7 +304,7 @@ PY_OBJECTS
         kube wait "clusterissuer/$issuer" --for=condition=Ready --timeout=120s >/dev/null || fail 'SRE ClusterIssuer is not ready'
         kube -n "$namespace" get configmap "$issuer" -o json > "$work/ca-$issuer.json" || fail "SRE public trust ConfigMap is missing: $namespace/$issuer"
     done < "$work/issuers"
-    helm_command template flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=cluster.$namespace.svc:3000" --set-string "service.externalIPs[0]=$ui_address" > "$work/ui.yaml"
+    helm_command template flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" > "$work/ui.yaml"
     # Inspect stored identities before any mutation: new chart defaults must never
     # silently move an existing Flame away from its storage and worker identities.
     helm_command list --namespace "$namespace" --deployed --failed --pending --uninstalling --uninstalled --superseded --filter '^flame-cluster$' -o json > "$work/releases.json" || fail 'cannot inspect existing Flame Helm release'
@@ -389,7 +420,7 @@ PY_NAMESPACES
         kube -n "$flame_namespace" wait "flamecluster/$flame_name" --for=condition=Ready --timeout=15m
         printf 'Flame %s/%s is ready.\n' "$flame_namespace" "$flame_name"
     done < "$work/flames.tsv"
-    helm_command upgrade --install flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=cluster.$namespace.svc:3000" --set-string "service.externalIPs[0]=$ui_address" --wait --atomic --timeout 5m
+    helm_command upgrade --install flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" --wait --atomic --timeout 5m
     printf 'Flame management service installed in %s.\n' "$namespace"
     printf 'Console: http://%s/\n' "$ui_address"
     exit 0
@@ -641,7 +672,7 @@ namespace="$(cat "$work/namespace")"
 worker="$(cat "$work/worker")"
 case "$(uname -m)" in x86_64|amd64) architecture=amd64 ;; aarch64|arm64) architecture=arm64 ;; *) fail 'unsupported worker CPU architecture' ;; esac
 asset="flmlet-linux-$architecture.tar.gz"
-fetch SHA256SUMS
+fetch_checksums
 fetch "$asset"
 verify "$asset"
 extract "$asset"

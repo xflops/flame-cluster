@@ -668,13 +668,28 @@ fn bootstrap_phase(
     let phase = identity
         .as_object_mut()
         .and_then(|object| object.remove("phase"));
-    if identity != bootstrap_identity(settings, worker, desired) {
+    let mut selected = bootstrap_identity(settings, worker, desired);
+    let same_selection = identity == selected;
+    // Runtime/Python selection may change while an installation is pending.
+    // Ownership remains valid only for the same worker and local paths.
+    for key in ["version", "python"] {
+        if !identity.get(key).is_some_and(Value::is_string) {
+            if settings.adopt_existing {
+                return Ok(None);
+            }
+            return Err(Error::Invalid("invalid runtime bootstrap identity".into()));
+        }
+        identity.as_object_mut().unwrap().remove(key);
+        selected.as_object_mut().unwrap().remove(key);
+    }
+    if identity != selected {
         return Ok(None);
     }
     match phase.as_ref().and_then(Value::as_str) {
         None if phase.is_none() => Ok(Some(BootstrapPhase::Installing)),
         Some("installing") => Ok(Some(BootstrapPhase::Installing)),
-        Some("configuring") => Ok(Some(BootstrapPhase::Configuring)),
+        Some("configuring") if same_selection => Ok(Some(BootstrapPhase::Configuring)),
+        Some("configuring") => Ok(Some(BootstrapPhase::Installing)),
         _ if settings.adopt_existing => Ok(None),
         _ => Err(Error::Invalid("invalid runtime bootstrap phase".into())),
     }
@@ -886,6 +901,22 @@ fn installed_python_version(host: &mut impl Host, settings: &Settings) -> Result
         }))
 }
 
+fn python_sdk_installed(host: &mut impl Host, settings: &Settings, python: &str) -> Result<bool> {
+    // Upstream setup.sh installs its wheel through uv pip --prefix. Inspect
+    // that prefix directly; the old desired environment alone is not evidence
+    // that an earlier flmlet actually installed the requested Python SDK.
+    for library in ["lib", "lib64"] {
+        let path = settings
+            .prefix
+            .join(library)
+            .join(format!("python{python}/site-packages/flamepy/__init__.py"));
+        if host.read(&path)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn record_python_version(
     host: &mut impl Host,
     settings: &Settings,
@@ -910,6 +941,7 @@ fn bootstrap_needed(
     let needed = runtime_missing(host, settings, worker)
         || !version_matches(&desired.version, version)
         || python.is_some_and(|python| python != worker.spec.python_version)
+        || !python_sdk_installed(host, settings, &worker.spec.python_version)?
         || systemd_installation_needed(host, settings)?
         || matches!(
             bootstrap_phase(host, settings, worker, desired)?,
@@ -961,11 +993,12 @@ fn ensure_runtime(
         let installed = installed_version(host, settings)?;
         if runtime_missing(host, settings, worker)
             || !version_matches(&desired.version, installed.as_deref())
+            || !python_sdk_installed(host, settings, &worker.spec.python_version)?
             || host.read(&settings.unit_path(FEM))?.is_none()
             || host.read(&settings.unit_path(FOC))?.is_none()
         {
             return Err(Error::Invalid(
-                "Flame installer did not provide the selected runtime and systemd units".into(),
+                "Flame installer did not provide the selected runtime, Python SDK, and systemd units".into(),
             ));
         }
         record_python_version(host, settings, worker)?;

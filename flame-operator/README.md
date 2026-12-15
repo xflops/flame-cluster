@@ -73,6 +73,14 @@ The frontend NodePort defaults to 30080; worker backend traffic uses NodePort + 
 Both ports use native server-authenticated TLS. The controller issues the server
 certificate and distributes only validated public CA certificates through
 `status.controlPlaneCa`. Native Flame mTLS remains future work.
+
+If reconciliation fails, the operator marks the cluster unready and rechecks
+the previously published CA, server certificate and backend TLS policy. A
+missing or changed CA, an unready certificate or a rejected policy clears
+worker trust. On an unchanged cluster generation, a temporary API read failure
+alone does not withdraw trust. After a spec change, retaining trust requires
+the same frontend endpoint and fresh checks against the configured issuer.
+
 An optional `spec.endpoint: ip:port` selects an RFC 1918 LAN address and NodePort
 and publishes frontend/backend endpoints in status. SREs choose which routable
 Kubernetes node workers connect to; the operator does not discover or manage nodes.

@@ -1090,6 +1090,22 @@ async fn direct_tls_and_mtls_verify_the_server_and_client_identity() {
     let certificate = std::fs::read(directory.path().join("identity.crt")).unwrap();
     let key = std::fs::read(directory.path().join("identity.key")).unwrap();
     let ca = std::fs::read(directory.path().join("ca.crt")).unwrap();
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-keyout",
+        "other.key",
+        "-out",
+        "other.crt",
+        "-subj",
+        "/CN=Other CA",
+    ]);
+    let other = std::fs::read(directory.path().join("other.crt")).unwrap();
     for mtls in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("https://{}", listener.local_addr().unwrap());
@@ -1118,8 +1134,29 @@ async fn direct_tls_and_mtls_verify_the_server_and_client_identity() {
             config.key_file = Some(directory.path().join("identity.key"));
         }
         let app = router(AppState::connect(config.clone()).unwrap());
-        assert_eq!(get(app, "/api/sessions").await.0, StatusCode::OK);
+        assert_eq!(get(app.clone(), "/api/sessions").await.0, StatusCode::OK);
+        // The same router must stop using a previously healthy connection
+        // when mounted trust or identity changes, and recover after repair.
+        let ca_path = config.ca_file.as_ref().unwrap();
+        std::fs::write(ca_path, &other).unwrap();
+        assert_eq!(
+            get(app.clone(), "/api/sessions").await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        std::fs::write(ca_path, &ca).unwrap();
+        assert_eq!(get(app.clone(), "/api/sessions").await.0, StatusCode::OK);
         if mtls {
+            let cert_path = config.cert_file.as_ref().unwrap();
+            let key_path = config.key_file.as_ref().unwrap();
+            std::fs::write(cert_path, &other).unwrap();
+            std::fs::copy(directory.path().join("other.key"), key_path).unwrap();
+            assert_eq!(
+                get(app.clone(), "/api/sessions").await.0,
+                StatusCode::BAD_GATEWAY
+            );
+            std::fs::write(cert_path, &certificate).unwrap();
+            std::fs::write(key_path, &key).unwrap();
+            assert_eq!(get(app, "/api/sessions").await.0, StatusCode::OK);
             let mut anonymous = config.clone();
             anonymous.cert_file = None;
             anonymous.key_file = None;
@@ -1600,6 +1637,18 @@ async fn nodes_show_namespaced_enrolled_workers_before_fem_and_filter_sort_and_p
     second.namespace = Some("flame-2".into());
     second.name = Some("flame-2".into());
     let app = fleet_router(vec![("flame-1".into(), first), ("flame-2".into(), second)]).unwrap();
+    let (status, snapshot) = get(app.clone(), "/api/connections/flame-1/nodes/snapshot").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        paths.lock().unwrap().len(),
+        2,
+        "one list plus its continuation"
+    );
+    assert_eq!(snapshot["total"], 5);
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 5);
+    assert_eq!(snapshot["items"][0]["metadata"], json!({"name":"zulu"}));
+    assert_eq!(snapshot["items"][0]["readiness"], "Ready");
+    assert_eq!(snapshot["items"][4]["readiness"], "Deleting");
     let (status, page) = get(app.clone(), "/api/nodes?pageSize=2").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["total"], 5);

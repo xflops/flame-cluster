@@ -8,13 +8,14 @@ use axum::{
 use serde_json::{Value, json};
 
 pub(crate) async fn detail(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     validate_session_id(&id)?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let session = state
-            .client
+            .client()
+            .await?
             .get_session(GetSessionRequest {
                 session_id: id.clone(),
             })

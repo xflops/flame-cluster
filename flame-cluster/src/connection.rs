@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 pub type ApiError = (StatusCode, Json<Value>);
@@ -239,9 +239,73 @@ impl ConnectionConfig {
     }
 }
 
+#[derive(PartialEq)]
+struct TlsFiles {
+    ca: Option<Vec<u8>>,
+    identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl TlsFiles {
+    fn read(config: &ConnectionConfig) -> std::io::Result<Self> {
+        let ca = config.ca_file.as_ref().map(std::fs::read).transpose()?;
+        let identity = match (&config.cert_file, &config.key_file) {
+            (Some(cert), Some(key)) => Some((std::fs::read(cert)?, std::fs::read(key)?)),
+            _ => None,
+        };
+        Ok(Self { ca, identity })
+    }
+
+    fn channel(&self, config: &ConnectionConfig) -> Result<Channel, ConfigError> {
+        let mut endpoint = Endpoint::from_shared(config.endpoint.clone())?
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(12));
+        if config.endpoint.starts_with("https://") {
+            let mut tls = ClientTlsConfig::new();
+            if let Some(ca) = &self.ca {
+                tls = tls.ca_certificate(Certificate::from_pem(ca.clone()));
+            } else {
+                tls = tls.with_native_roots();
+            }
+            if let Some((cert, key)) = &self.identity {
+                tls = tls.identity(Identity::from_pem(cert.clone(), key.clone()));
+            }
+            if let Some(domain) = &config.tls_domain {
+                tls = tls.domain_name(domain);
+            }
+            endpoint = endpoint.tls_config(tls)?;
+        }
+        Ok(endpoint.connect_lazy())
+    }
+}
+
+struct RpcConnection {
+    config: Arc<ConnectionConfig>,
+    current: tokio::sync::Mutex<(TlsFiles, Channel)>,
+}
+
+impl RpcConnection {
+    async fn client(&self) -> Result<FrontendClient<Channel>, ApiError> {
+        // Serialize refreshes per connection so an older read cannot replace a
+        // newer channel. In-flight RPCs keep their original channel clone.
+        let mut current = self.current.lock().await;
+        if self.config.ca_file.is_some() || self.config.cert_file.is_some() {
+            let config = self.config.clone();
+            let files = tokio::task::spawn_blocking(move || TlsFiles::read(&config))
+                .await
+                .map_err(upstream)?
+                .map_err(upstream)?;
+            if files != current.0 {
+                let channel = files.channel(&self.config).map_err(upstream)?;
+                *current = (files, channel);
+            }
+        }
+        Ok(FrontendClient::new(current.1.clone()))
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pub(crate) client: FrontendClient<Channel>,
+    rpc: Arc<RpcConnection>,
     pub(crate) endpoint: String,
     pub(crate) display_name: String,
     pub(crate) namespace: Option<String>,
@@ -256,6 +320,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) async fn client(&self) -> Result<FrontendClient<Channel>, ApiError> {
+        self.rpc.client().await
+    }
+
     pub fn connect(config: ConnectionConfig) -> Result<Self, ConfigError> {
         Self::connect_with_kubernetes(config, None)
     }
@@ -274,29 +342,13 @@ impl AppState {
                 "a Kubernetes client is required for configured worker and Secret sources".into(),
             );
         }
-        let mut endpoint = Endpoint::from_shared(config.endpoint.clone())?
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(12));
-        if config.endpoint.starts_with("https://") {
-            let mut tls = ClientTlsConfig::new();
-            if let Some(path) = &config.ca_file {
-                tls = tls.ca_certificate(Certificate::from_pem(std::fs::read(path)?));
-            } else {
-                tls = tls.with_native_roots();
-            }
-            if let (Some(cert), Some(key)) = (&config.cert_file, &config.key_file) {
-                tls = tls.identity(Identity::from_pem(
-                    std::fs::read(cert)?,
-                    std::fs::read(key)?,
-                ));
-            }
-            if let Some(domain) = &config.tls_domain {
-                tls = tls.domain_name(domain);
-            }
-            endpoint = endpoint.tls_config(tls)?;
-        }
+        let files = TlsFiles::read(&config)?;
+        let channel = files.channel(&config)?;
         Ok(Self {
-            client: FrontendClient::new(endpoint.connect_lazy()),
+            rpc: Arc::new(RpcConnection {
+                config: Arc::new(config.clone()),
+                current: tokio::sync::Mutex::new((files, channel)),
+            }),
             endpoint: config.endpoint,
             display_name: config.display_name,
             namespace: config.namespace,

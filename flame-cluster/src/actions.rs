@@ -136,5 +136,5 @@ pub(crate) async fn action(
     Json(_): Json<ActionBody>,
 ) -> Result<Response, ApiError> {
     validate(&headers, &session, &action)?;
-    execute(state.client, session, &action).await
+    execute(state.client().await?, session, &action).await
 }

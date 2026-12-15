@@ -179,6 +179,58 @@ fn owner_header_routes_point_to_exact_lan_caches() {
 }
 
 #[test]
+fn cache_resource_names_never_alias_shared_routes_or_another_worker() {
+    let spec = spec();
+    let long = "worker.with.dots";
+    let alias = format!("node-{}", &flame_operator::digest(&long).unwrap()[..16]);
+    let endpoints = ["initial", "bootstrap", "foo", "bootstrap-foo", long, &alias]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| CacheEndpoint {
+            name: name.into(),
+            address: format!("192.168.1.{}", index + 1),
+            cache_port: 9090,
+            ready: true,
+        })
+        .collect::<Vec<_>>();
+    let objects = resources::flame_resources(
+        "flame",
+        "flame-system",
+        "cluster-uid",
+        &spec,
+        &spec.image,
+        &endpoints,
+    )
+    .unwrap();
+    let mut identities = std::collections::BTreeSet::new();
+    for object in &objects {
+        let key = (
+            object["kind"].as_str().unwrap(),
+            object["metadata"]["name"].as_str().unwrap(),
+        );
+        assert!(identities.insert(key), "duplicate object {key:?}");
+    }
+    for worker in &endpoints {
+        let header = format!("{}:{}", worker.address, worker.cache_port);
+        let rule = objects
+            .iter()
+            .map(|o| &o["spec"]["rules"][0])
+            .find(|rule| rule["matches"][0]["headers"][0]["value"] == header)
+            .unwrap();
+        let service = &rule["backendRefs"][0]["name"];
+        assert_ne!(service, "flame-cache-bootstrap");
+        let slice = objects
+            .iter()
+            .find(|o| {
+                o["kind"] == "EndpointSlice"
+                    && o["metadata"]["labels"]["kubernetes.io/service-name"] == *service
+            })
+            .unwrap();
+        assert_eq!(slice["endpoints"][0]["addresses"][0], worker.address);
+    }
+}
+
+#[test]
 fn gateway_ipv4_endpoints_use_ip_sans_without_gateway_api_hostnames() {
     let mut spec = spec();
     spec.gateway.hostname = "192.168.3.149".into();

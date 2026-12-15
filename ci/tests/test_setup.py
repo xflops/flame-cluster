@@ -57,6 +57,8 @@ class Installer(unittest.TestCase):
         self.env.update(PATH=f'{self.bin}:{os.environ["PATH"]}', INSTALL_TEST_LOG=str(self.log), NO_PROXY='127.0.0.1,localhost')
         self.cluster_objects = self.root / 'cluster-objects.json'
         self.env['INSTALL_TEST_CLUSTER_OBJECTS'] = str(self.cluster_objects)
+        self.env['INSTALL_TEST_SERVICE'] = json.dumps({'kind': 'Service', 'metadata': {'name': 'cluster'},
+            'spec': {'ports': [{'name': 'http', 'port': 3000}]}})
         self.rendered_flames([('flame-1', 'flame-1', 'flame-client-ca')])
         write(self.bin / 'helm', '''#!/bin/sh
 printf 'helm %s\\n' "$*" >> "$INSTALL_TEST_LOG"
@@ -80,6 +82,7 @@ case "$*" in
   *'config view --minify'*) printf '%s\\n' "${INSTALL_TEST_KUBE_SERVER-https://192.168.3.10:6443}" ;;
   *'create --dry-run=client --validate=false'*)
     case "$*" in *'/previous-cluster.yaml'*) cat "$INSTALL_TEST_PREVIOUS_OBJECTS" ;;
+      *'/service.yaml'*) printf '%s\\n' "$INSTALL_TEST_SERVICE" ;;
       *) cat "$INSTALL_TEST_CLUSTER_OBJECTS" ;; esac ;;
   *'get configmap '*)
     [ "${INSTALL_TEST_MISSING_CA:-0}" != 1 ] || exit 1
@@ -175,9 +178,10 @@ esac
         output = json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': items}) if list_output else '\n'.join(json.dumps(item, indent=2) for item in items)
         self.cluster_objects.write_text(output)
 
-    def run_setup(self, *args, trace=False, **updates):
+    def run_setup(self, *args, trace=False, network=False, **updates):
         environment = self.env | updates
-        result = subprocess.run(['sh', *(['-x'] if trace else []), str(ROOT / 'setup.sh'), '--artifacts-dir', str(self.artifacts), *args], capture_output=True, text=True, env=environment)
+        source = [] if network else ['--artifacts-dir', str(self.artifacts)]
+        result = subprocess.run(['sh', *(['-x'] if trace else []), str(ROOT / 'setup.sh'), *source, *args], capture_output=True, text=True, env=environment)
         self.assertNotIn(self.credential, result.stdout + result.stderr)
         self.assertNotIn(self.durable_credential, result.stdout + result.stderr)
         self.assertNotIn(self.token.read_text(), result.stdout + result.stderr)
@@ -204,7 +208,7 @@ esac
         for invocation in ui_invocations:
             self.assertIn(f'service.externalIPs[0]={address}', invocation)
         cluster_invocations = [line for line in operations if 'template flame-cluster ' in line or '--install flame-cluster ' in line]
-        self.assertEqual(len(cluster_invocations), 2)
+        self.assertEqual(len(cluster_invocations), 3)
         for invocation in cluster_invocations:
             encoded = invocation.split('--set-json cluster.security.allowedHosts=', 1)[1]
             hosts, _ = json.JSONDecoder().raw_decode(encoded)
@@ -225,7 +229,7 @@ esac
         operations = self.operations().splitlines()
         self.assertTrue(any('config view --minify' in line for line in operations))
         cluster_invocations = [line for line in operations if 'template flame-cluster ' in line or '--install flame-cluster ' in line]
-        self.assertEqual(len(cluster_invocations), 2)
+        self.assertEqual(len(cluster_invocations), 3)
         for invocation in cluster_invocations:
             self.assertIn('flames[0].gateway.hostname=192.168.3.10', invocation)
             self.assertIn('flames[0].endpointHost=192.168.3.10', invocation)
@@ -233,6 +237,82 @@ esac
         self.assertNotIn('flames[0].name=', self.operations())
         self.assertNotIn('flames[0].version=', self.operations())
         self.assert_ui_exposure(result, '192.168.3.10', '192.168.3.10')
+
+    def fake_downloads(self):
+        self.env['INSTALL_TEST_ASSETS'] = str(self.artifacts)
+        write(self.bin / 'curl', '''#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$INSTALL_TEST_LOG"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        https://github.com/xflops/flame-cluster/releases/latest)
+            printf 'https://github.com/xflops/flame-cluster/releases/tag/%s' "$INSTALL_TEST_LATEST"
+            exit 0 ;;
+        https://github.com/xflops/flame-cluster/releases/download/*)
+            [ "$2" = -o ] || exit 1
+            cp "$INSTALL_TEST_ASSETS/${1##*/}" "$3"
+            exit $? ;;
+    esac
+    shift
+done
+exit 1
+''')
+
+    def test_latest_pins_each_upgrade_to_one_release(self):
+        self.fake_downloads()
+        for tag in ['sha-' + 'a' * 40, 'sha-' + 'b' * 40]:
+            self.log.write_text('')
+            result = self.run_setup(network=True, INSTALL_TEST_LATEST=tag)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            operations = self.operations()
+            self.assertEqual(operations.count('/releases/latest'), 1)
+            for asset in ['SHA256SUMS', 'flame-cluster-charts.tar.gz']:
+                self.assertIn(f'/releases/download/{tag}/{asset}', operations)
+            upgrades = [line for line in operations.splitlines() if 'helm upgrade' in line]
+            self.assertEqual(len(upgrades), 3)
+            for line in upgrades:
+                self.assertIn(f'image.tag={tag}', line)
+
+    def test_pinned_release_and_custom_image_skip_latest_lookup(self):
+        self.fake_downloads()
+        result = self.run_setup('--version', 'v1.0', '--image-tag', 'custom', network=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('/releases/latest', self.operations())
+        self.assertIn('/releases/download/v1.0/SHA256SUMS', self.operations())
+        self.assertIn('cluster.image.tag=custom', self.operations())
+
+    def test_latest_join_pins_worker_and_checksums(self):
+        self.fake_downloads()
+        tag = 'sha-' + 'c' * 40
+        result = self.run_setup(*self.worker_args(), network=True, INSTALL_TEST_LATEST=tag)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.operations().count('/releases/latest'), 1)
+        for asset in ['SHA256SUMS', 'flmlet-linux-amd64.tar.gz']:
+            self.assertIn(f'/releases/download/{tag}/{asset}', self.operations())
+
+    def test_invalid_latest_tag_aborts_before_installation(self):
+        self.fake_downloads()
+        result = self.run_setup(network=True, INSTALL_TEST_LATEST='sha-not-a-commit')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('/releases/download/', self.operations())
+        self.no_install()
+
+    def test_ui_uses_rendered_management_service_name_and_http_port(self):
+        values = self.root / 'service.yaml'
+        values.write_text('cluster:\n  fullnameOverride: custom\n  service: {port: 3100}\n')
+        service = {'kind': 'Service', 'metadata': {'name': 'custom'}, 'spec': {'ports': [
+            {'name': 'metrics', 'port': 9090}, {'name': 'http', 'port': 3100, 'targetPort': 'http'}]}}
+        result = self.run_setup('--values', str(values), '--namespace', 'management', INSTALL_TEST_SERVICE=json.dumps(service))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        render = next(line for line in self.operations().splitlines() if '--show-only templates/service.yaml' in line)
+        self.assertIn(f'--values {values}', render)
+        self.assertEqual(self.operations().count('consoleUpstream=custom.management.svc:3100'), 2)
+
+    def test_missing_http_service_port_changes_nothing(self):
+        service = {'kind': 'Service', 'metadata': {'name': 'cluster'}, 'spec': {'ports': []}}
+        result = self.run_setup(INSTALL_TEST_SERVICE=json.dumps(service))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid rendered management Service', result.stderr)
+        self.no_install()
 
     def test_explicit_kubeconfig_is_used_for_endpoint_discovery(self):
         kubeconfig = self.root / 'selected-kubeconfig'
@@ -427,7 +507,7 @@ esac
         operations = self.operations().splitlines()
         rendered = [index for index, line in enumerate(operations) if 'helm template' in line]
         writes = [index for index, line in enumerate(operations) if 'kubectl apply' in line or 'helm upgrade' in line]
-        self.assertEqual(len(rendered), 3)
+        self.assertEqual(len(rendered), 4)
         self.assertLess(max(rendered), min(writes))
         upgrades = [line for line in operations if 'helm upgrade' in line]
         self.assertEqual(len(upgrades), 3)

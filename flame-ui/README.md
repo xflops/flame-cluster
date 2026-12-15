@@ -7,7 +7,7 @@ Switching clusters preserves the resource view while clearing pages, filters,
 drawers, pending requests, and credentials from the previous Flame.
 
 Navigation is Dashboard, Nodes, Executors, Applications, Sessions, Volumes, Settings.
-Dashboard reads the complete selected cluster node inventory in bounded pages.
+Dashboard reads one snapshot of the selected cluster's node readiness, capacity, and usage per refresh.
 Overview shows a circular Ready/not-ready node chart alongside the reported GPU,
 CPU, and memory capacity totals. The Current usage section below it summarizes
 the latest reports for the cluster. Use a monitoring system such as Prometheus

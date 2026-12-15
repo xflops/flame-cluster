@@ -216,7 +216,16 @@ pub fn flame_resources(
     output.push(cache_service(&bootstrap, namespace));
     // One Service port can target different per-worker cache ports through EndpointSlices.
     for worker in workers {
-        let id = if dns_label(&worker.name, 24) {
+        // Reserve the shared Service and fallback route, the bootstrap slice
+        // prefix, and the namespace used for hashed worker names.
+        let hashed_id = worker.name.strip_prefix("node-").is_some_and(|suffix| {
+            suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+        let id = if dns_label(&worker.name, 24)
+            && !matches!(worker.name.as_str(), "bootstrap" | "initial")
+            && !worker.name.starts_with("bootstrap-")
+            && !hashed_id
+        {
             worker.name.clone()
         } else {
             format!("node-{}", &crate::digest(&worker.name)?[..16])

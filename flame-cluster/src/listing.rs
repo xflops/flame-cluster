@@ -152,7 +152,9 @@ pub(crate) async fn resources(
     Path(resource): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(read_resource(state.client, &resource, &query).await?))
+    Ok(Json(
+        read_resource(state.client().await?, &resource, &query).await?,
+    ))
 }
 
 // Tasks request exactly one native metadata page, including for deep pages.
@@ -197,7 +199,7 @@ pub(crate) async fn tasks(
     validate_task_query(&query)?;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        read_task_page(state.client, id, &query),
+        read_task_page(state.client().await?, id, &query),
     )
     .await
     .map_err(|_| {

@@ -11,7 +11,7 @@ use axum::{
 use serde_json::{Value, json};
 
 pub(crate) async fn list(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let offset = query.offset()?;
@@ -24,7 +24,8 @@ pub(crate) async fn list(
         total: None,
     };
     let response = state
-        .client
+        .client()
+        .await?
         .list_volumes(rpc::ListVolumesRequest {
             paging: Some(requested),
         })

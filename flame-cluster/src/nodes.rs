@@ -150,6 +150,36 @@ async fn inventory(state: AppState) -> Result<Vec<DynamicObject>, ApiError> {
     Err(unavailable())
 }
 
+async fn read_workers(state: AppState) -> Result<Vec<DynamicObject>, ApiError> {
+    tokio::time::timeout(std::time::Duration::from_secs(12), inventory(state))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+// Keep all dashboard readings on one Kubernetes list/continue chain. Omit
+// annotations, PCI inventories, and other details used only by the Nodes page.
+pub(crate) async fn snapshot(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let workers = read_workers(state).await?;
+    let now = Utc::now();
+    let mut items = Vec::with_capacity(workers.len());
+    for worker in workers {
+        let row = serde_json::to_value(worker).map_err(|_| unavailable())?;
+        let status = &row["status"];
+        items.push(json!({
+            "metadata": {"name": row["metadata"]["name"]},
+            "readiness": readiness(&row, now),
+            "status": {
+                "lastHeartbeatTime": status["lastHeartbeatTime"],
+                "capacity": status["capacity"],
+                "usage": status["usage"]
+            }
+        }));
+    }
+    Ok(Json(
+        json!({"total":items.len(),"items":items,"observedAt":now.to_rfc3339()}),
+    ))
+}
+
 pub(crate) async fn list(
     State(state): State<AppState>,
     Query(query): Query<PageQuery>,
@@ -161,9 +191,7 @@ pub(crate) async fn list(
             Json(json!({"error":"Invalid resource state"})),
         ));
     }
-    let mut workers = tokio::time::timeout(std::time::Duration::from_secs(12), inventory(state))
-        .await
-        .map_err(|_| unavailable())??;
+    let mut workers = read_workers(state).await?;
     workers.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     let now = Utc::now();
     let items = workers

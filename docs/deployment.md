@@ -28,6 +28,14 @@ Use a kubeconfig whose server address is reachable from clients and workers:
 curl -fsSL https://xflops.io/cluster/setup.sh | sh
 ```
 
+For network installs, setup resolves `latest` once to the immutable GitHub
+release tag (`sha-<commit>`). The chart archive, checksums, and management
+images use that tag, so a new release rolls out even when only the binaries
+changed. Worker joins also download the worker archive and checksums from one
+release. Use `--version TAG` to pin a release or `--image-tag TAG` to override
+the management images. Local `--artifacts-dir` installs skip release discovery
+and default to the requested version or `latest` for the image tag.
+
 `--values FILE` is optional. `--kubeconfig FILE` selects a different kubeconfig;
 otherwise kubectl's current context is used. The installer derives the UI external
 IPv4, gateway host, enrollment API address, and worker frontend address from that
@@ -199,7 +207,9 @@ when renewed. An unavailable bundle produces an error, without exposing other
 Secret entries. The management API does not discover or accept arbitrary Secret
 names from the download request.
 
-The UI proxies to `cluster.<management-namespace>.svc:3000`. The backend talks
+The UI proxies to `cluster.<management-namespace>.svc:3000` by default. Setup
+uses the rendered management Service name and HTTP port, including overrides
+from `cluster.fullnameOverride` and `cluster.service.port`. The backend talks
 to each FLM through its in-cluster session-manager Service for workload
 resources; Nodes uses the namespace-scoped Kubernetes FlameWorker API. Neither
 path requires Tailscale or a NodePort for in-cluster reads. Tailscale may carry browser and administrative access to k3s.
@@ -208,9 +218,9 @@ Setup configures the UI Service's `service.externalIPs` and
 `cluster.security.allowedHosts` from the kubeconfig endpoint together. For manual
 Helm deployment, configure those fields with the node-owned address you intend
 to expose. Add any UI/SSO hostname to the host allowlist and restrict access
-through trusted tailnet policy or an authentication proxy. Change
-`cluster.fullnameOverride` and `flame-ui.consoleUpstream` together if renaming
-the management Service.
+through trusted tailnet policy or an authentication proxy. For manual Helm
+installs, set the UI chart's `consoleUpstream` to match any changes to the
+management Service name or port.
 
 ## Ports and TLS
 

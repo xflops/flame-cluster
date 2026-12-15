@@ -124,7 +124,7 @@ async fn reconcile(cluster: Arc<FlameCluster>, ctx: Arc<Context>) -> Result<Acti
             Ok(Action::requeue(delay))
         }
         Err(error) => {
-            let status = cluster::status(
+            let mut status = cluster::status(
                 cluster.status.as_ref(),
                 cluster.metadata.generation.unwrap_or(0),
                 false,
@@ -133,10 +133,83 @@ async fn reconcile(cluster: Arc<FlameCluster>, ctx: Arc<Context>) -> Result<Acti
                 BTreeMap::new(),
                 BTreeMap::new(),
             );
+            status.control_plane_ca = retained_trust(&cluster, &ctx).await;
             let _ = write_status(&cluster, &ctx, &status).await;
             Err(error)
         }
     }
+}
+
+async fn public_ca(client: Client, namespace: &str, issuer: &str) -> Result<Option<String>, Error> {
+    Api::<ConfigMap>::namespaced(client, namespace)
+        .get_opt(issuer)
+        .await?
+        .and_then(|config| config.data.and_then(|data| data.get("ca.crt").cloned()))
+        .map(|pem| flame_operator::tls::public_ca(&pem))
+        .transpose()
+}
+
+// Flmlet shuts down services when trust is withdrawn. An unrelated failure
+// must not revoke previously verified trust, or publish a new CA prematurely.
+async fn retained_trust(cluster: &FlameCluster, ctx: &Context) -> Option<String> {
+    let previous = cluster.status.as_ref()?;
+    let changed = cluster.metadata.generation != Some(previous.observed_generation);
+    if changed
+        && previous
+            .endpoints
+            .get("frontend")
+            .map_or("", String::as_str)
+            != cluster.spec.endpoint
+    {
+        return None;
+    }
+    let ca = previous.control_plane_ca.as_ref()?;
+    let namespace = cluster.namespace()?;
+    match public_ca(
+        ctx.client.clone(),
+        &namespace,
+        &cluster.spec.gateway.issuer_name,
+    )
+    .await
+    {
+        Ok(current) if current.as_ref() == Some(ca) => {}
+        Err(Error::Kube(_)) if !changed => {} // A failed read is not evidence of removal.
+        _ => return None,
+    }
+    let name = cluster.name_any();
+    let tls_name = format!("{name}-control-plane-tls");
+    for (version, kind) in [
+        ("cert-manager.io/v1", "Certificate"),
+        ("gateway.networking.k8s.io/v1", "BackendTLSPolicy"),
+    ] {
+        let api = cluster::dynamic_api(ctx.client.clone(), version, kind, Some(&namespace)).ok()?;
+        let Ok(observed) = api.get_opt(&tls_name).await else {
+            if changed {
+                return None;
+            }
+            continue;
+        };
+        let resource = serde_json::to_value(observed?).ok()?;
+        // Across spec generations only carry trust forward when the active
+        // certificate and policy still use the selected issuer.
+        let issuer = &cluster.spec.gateway.issuer_name;
+        let valid = if kind == "Certificate" {
+            cluster::condition_ready(&resource, "Ready")
+                && (!changed || resource["spec"]["issuerRef"]["name"] == *issuer)
+        } else {
+            client_policy::backend_accepted(
+                &resource,
+                &format!("{name}-session-manager"),
+                &format!("{name}-gateway"),
+                &namespace,
+            ) && (!changed
+                || resource["spec"]["validation"]["caCertificateRefs"][0]["name"] == *issuer)
+        };
+        if !valid {
+            return None;
+        }
+    }
+    Some(ca.clone())
 }
 
 async fn reconcile_inner(
@@ -205,12 +278,7 @@ async fn reconcile_inner(
     .await?;
     let version = &spec.version;
     let image = resources::session_image(&spec);
-    let public_ca = Api::<ConfigMap>::namespaced(ctx.client.clone(), &namespace)
-        .get_opt(&spec.gateway.issuer_name)
-        .await?
-        .and_then(|config| config.data.and_then(|data| data.get("ca.crt").cloned()))
-        .map(|pem| flame_operator::tls::public_ca(&pem))
-        .transpose()?;
+    let public_ca = public_ca(ctx.client.clone(), &namespace, &spec.gateway.issuer_name).await?;
     let server_secret = Api::<Secret>::namespaced(ctx.client.clone(), &namespace)
         .get_opt(&format!("{name}-control-plane-tls"))
         .await?;
@@ -420,6 +488,120 @@ mod status_tests {
     use http_body_util::BodyExt;
     use kube::client::Body;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn failed_worker_list_only_retains_previously_verified_unchanged_trust() {
+        const CA: &str = include_str!("../tests/fixtures/control-plane-ca.pem");
+        for case in [
+            "healthy",
+            "unavailable",
+            "missing",
+            "invalid",
+            "rotated",
+            "certificate",
+            "policy",
+            "unrelated-edit",
+            "new-issuer",
+            "new-endpoint",
+            "edit-unavailable",
+        ] {
+            let mut cluster = FlameCluster::new(
+                "flame",
+                serde_json::from_value(json!({"gateway":{"hostname":"flame.test"}})).unwrap(),
+            );
+            cluster.metadata.namespace = Some("training".into());
+            cluster.metadata.uid = Some("cluster-uid".into());
+            cluster.metadata.finalizers = Some(vec![FINALIZER.into()]);
+            cluster.metadata.generation = Some(match case {
+                "unrelated-edit" | "new-issuer" | "new-endpoint" | "edit-unavailable" => 2,
+                _ => 1,
+            });
+            match case {
+                "new-issuer" => cluster.spec.gateway.issuer_name = "new-ca".into(),
+                "new-endpoint" => cluster.spec.endpoint = "192.168.1.2:30080".into(),
+                "unrelated-edit" => cluster.spec.rollout_revision = "restart".into(),
+                _ => {}
+            }
+            cluster.status = Some(OperatorStatus {
+                observed_generation: 1,
+                control_plane_ca: Some(CA.into()),
+                ..Default::default()
+            });
+            let captured = Arc::new(Mutex::new(None));
+            let updated = captured.clone();
+            let client = Client::new(
+                tower::service_fn(move |request: Request<Body>| {
+                    let updated = updated.clone();
+                    async move {
+                        let path = request.uri().path();
+                        let value = if path.ends_with("/status") {
+                            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                            let submitted: FlameCluster = serde_json::from_slice(&bytes).unwrap();
+                            *updated.lock().unwrap() = submitted.status;
+                            return Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                                bytes,
+                            )));
+                        } else if path.ends_with("/flameworkers")
+                            || matches!(case, "unavailable" | "edit-unavailable")
+                        {
+                            let error = json!({"apiVersion":"v1","kind":"Status","status":"Failure",
+                                "reason":"ServiceUnavailable","code":503,"message":"temporary failure"});
+                            return Ok(Response::builder()
+                                .status(503)
+                                .body(Body::from(serde_json::to_vec(&error).unwrap()))
+                                .unwrap());
+                        } else if path.ends_with("/configmaps/flame-client-ca")
+                            || path.ends_with("/configmaps/new-ca")
+                        {
+                            let data = match case {
+                                "missing" => json!({}),
+                                "invalid" => json!({"ca.crt":"invalid"}),
+                                "rotated" => json!({"ca.crt":format!("{CA}{CA}")}),
+                                _ => json!({"ca.crt":CA}),
+                            };
+                            json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{},"data":data})
+                        } else if path.ends_with("/certificates/flame-control-plane-tls") {
+                            json!({"apiVersion":"cert-manager.io/v1","kind":"Certificate","metadata":{},
+                                "spec":{"issuerRef":{"name":"flame-client-ca"}},
+                                "status":{"conditions":[{"type":"Ready","status":if case=="certificate" {"False"} else {"True"}}]}})
+                        } else {
+                            assert!(path.ends_with("/backendtlspolicies/flame-control-plane-tls"));
+                            json!({"apiVersion":"gateway.networking.k8s.io/v1","kind":"BackendTLSPolicy","metadata":{"generation":1},
+                                "spec":{"targetRefs":[{"group":"","kind":"Service","name":"flame-session-manager","sectionName":"frontend"}],
+                                    "validation":{"caCertificateRefs":[{"name":"flame-client-ca"}]}},
+                                "status":{"ancestors":[{"controllerName":"gateway.envoyproxy.io/gatewayclass-controller",
+                                    "ancestorRef":{"name":"flame-gateway"},"conditions":[
+                                        {"type":"Accepted","status":"True","observedGeneration":1},
+                                        {"type":"ResolvedRefs","status":if case=="policy" {"False"} else {"True"},"observedGeneration":1}]}]}})
+                        };
+                        Ok(Response::new(Body::from(
+                            serde_json::to_vec(&value).unwrap(),
+                        )))
+                    }
+                }),
+                "default",
+            );
+            let context = Context {
+                client,
+                service: bootstrap::Service {
+                    namespace: "operator".into(),
+                    name: "flame-operator".into(),
+                },
+            };
+            assert!(
+                reconcile(Arc::new(cluster), Arc::new(context))
+                    .await
+                    .is_err()
+            );
+            let status = captured.lock().unwrap().take().unwrap();
+            assert_eq!(status.conditions[0].reason, "ReconcileFailed");
+            assert_eq!(
+                status.control_plane_ca.as_deref(),
+                matches!(case, "healthy" | "unavailable" | "unrelated-edit").then_some(CA),
+                "{case}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn readiness_loss_removes_stale_trust_credentials_and_endpoints() {

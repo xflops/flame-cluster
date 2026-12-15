@@ -63,6 +63,7 @@ async function fixture(page, options={}) {
       return route.fulfill({json:{items,page:currentPage,pageSize,total:3,hasNext:currentPage===1}});
     }
     if(options.fail) return route.fulfill({status:502,json:{error:'FLM is unavailable'}});
+    if(segments[4]==='nodes' && resource==='snapshot') return route.fulfill({json:{items:data.nodes,total:data.nodes.length}});
     if(!Object.hasOwn(data,resource)) return route.fulfill({status:404,json:{error:'Unknown resource'}});
     if(options.delays?.[resource]) await new Promise(resolve=>setTimeout(resolve,options.delays[resource]));
     const filter=url.searchParams.get('state'),rows=data[resource].filter(row=>!filter||(resource==='nodes' ? row.readiness : stateNames[resource][row.status.state])===filter);
@@ -81,7 +82,7 @@ test('root is the console and reads only its active Flame resource',async({page}
   await expect(clusters).toBeEnabled();
   await expect(clusters.locator('option')).toHaveText(['Training Flame']);
   await expect(clusters).toHaveValue('training');
-  expect(paths.every(p=>['/api/connections',scoped('connection'),scoped('nodes')].includes(p))).toBe(true);
+  expect(paths.every(p=>['/api/connections',scoped('connection'),scoped('nodes/snapshot')].includes(p))).toBe(true);
   await expect(page.locator('#navigation a')).toHaveText(['Dashboard','Nodes','Executors','Applications','Sessions','Volumes','Settings']);
   expect((await page.request.get('/dashboard')).status()).toBe(404);
   expect((await page.request.get('/console')).status()).toBe(404);
@@ -95,12 +96,12 @@ test('root is the console and reads only its active Flame resource',async({page}
   await expect(page.getByRole('heading',{name:'Dashboard',exact:true,level:1})).toBeVisible();
 });
 const cpuUsage=page=>page.getByRole('region',{name:'CPU usage',exact:true}).locator('.metric-value');
-test('dashboard sums reported capacity across pages and keeps cluster usage separate',async({page})=>{
+test('dashboard reads 101 workers in a single snapshot and keeps cluster usage separate',async({page})=>{
   const now=Date.parse('2030-01-01T00:00:00Z'),gib=1024**3;await page.clock.install({time:new Date(now)});
   const nodes=Array.from({length:101},(_,index)=>({metadata:{name:`worker-${index}`},readiness:index===100?'Pending':'Ready',status:{lastHeartbeatTime:new Date(now).toISOString(),capacity:index===0?{gpu:0,cpu:8,memory:gib}:index===100?{cpu:16,memory:3*gib}:undefined,usage:index===0?{cpuPercent:0,memory:{usedBytes:gib,totalBytes:8*gib}}:index===100?{cpuPercent:50,memory:{usedBytes:3*gib,totalBytes:8*gib},gpuDevices:[{pciAddress:'0000:01:00.0',utilizationPercent:0}]}:null}}));
-  const reads=[];page.on('request',request=>{const url=new URL(request.url());if(url.pathname===scoped('nodes'))reads.push(url.searchParams.get('page'))});
+  const reads=[];page.on('request',request=>{const url=new URL(request.url());if(url.pathname.startsWith(scoped('nodes')))reads.push(url.pathname+url.search)});
   await fixture(page,{inventories:{training:{...inventory,nodes}}});await page.goto('/');
-  await expect(page.getByRole('img',{name:'Nodes: 100 ready, 1 not ready, 101 total'})).toBeVisible();expect(reads).toEqual(['1','2']);
+  await expect(page.getByRole('img',{name:'Nodes: 100 ready, 1 not ready, 101 total'})).toBeVisible();expect(reads).toEqual([scoped('nodes/snapshot')]);
   await expect(page.locator('.usage-metric h3')).toHaveText(['GPU usage','CPU usage','Memory usage']);
   await expect(page.locator('.usage-metric .metric-value')).toHaveText(['0%','25%','4 GiB / 16 GiB']);
   await expect(page.getByRole('region',{name:'Memory usage'})).toContainText('Used / total · Reporting 2/101 nodes');
@@ -131,7 +132,7 @@ test('dashboard refreshes current readings and refuses incomplete inventories',a
   await expect(cpuUsage(page)).toHaveText('8%');
   await page.unroute('**/api/**');node.status.usage.cpuPercent=12;await fixture(page,{inventories:{training:{...inventory,nodes:[node]}}});await page.clock.fastForward(15000);
   await expect(cpuUsage(page)).toHaveText('12%');
-  await page.goto('/#/nodes');await page.route('**/api/connections/training/nodes?**',route=>route.fulfill({json:{items:[node],total:2,hasNext:false}}));await page.goto('/#/dashboard');
+  await page.goto('/#/nodes');await page.route('**/api/connections/training/nodes/snapshot',route=>route.fulfill({json:{items:[node],total:2,hasNext:false}}));await page.goto('/#/dashboard');
   await expect(page.locator('#notice')).toContainText('incomplete');await expect(page.locator('#notice')).toContainText('last successful data');
   await expect(cpuUsage(page)).toHaveText('12%');
 });
@@ -307,6 +308,21 @@ test('session commands use direct FLM actions and update available commands',asy
   await expect(page.getByRole('button',{name:'Delete',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Delete',exact:true}).click();
   await expect(page.getByRole('heading',{name:'No sessions yet'})).toBeVisible();
+});
+test('a filter change during a session action refreshes the new query and unlocks actions',async({page})=>{
+  const pending=deferred();
+  await fixture(page,{wait:{'training/close':pending.promise}});
+  await page.goto('/#/sessions');
+  page.on('dialog',dialog=>dialog.accept());
+  const requested=page.waitForRequest(request=>request.method()==='POST');
+  await page.getByRole('button',{name:'Close',exact:true}).click();
+  await requested;
+  await page.getByLabel('Filter by status').selectOption('Closed');
+  pending.resolve();
+  await expect(page.getByRole('button',{name:'Delete',exact:true})).toBeEnabled();
+  await expect(page.getByLabel('Filter by status')).toHaveValue('Closed');
+  await page.getByRole('button',{name:'Delete',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'No matching resources'})).toBeVisible();
 });
 test('mutation errors remain visible and preserve session state',async({page})=>{
   await fixture(page,{actionFail:true});await page.goto('/#/sessions');

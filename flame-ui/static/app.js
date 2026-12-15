@@ -20,30 +20,21 @@ const pageSize = 12;
 const apiBase = () => `/api/connections/${encodeURIComponent(state.connectionId)}`;
 const pageCache = new Map();
 function resourceUrl() {
-  if (state.view === 'dashboard') return `${apiBase()}/nodes?page=1&pageSize=100`;
+  if (state.view === 'dashboard') return `${apiBase()}/nodes/snapshot`;
   return `${apiBase()}/${state.view}?${new URLSearchParams({ page: state.page + 1, pageSize, state: state.filter })}`;
 }
 async function dashboardInventory(url, signal) {
-  const items = [], names = new Set();
-  let total;
-  for (let page = 1; page <= 500; page++) {
-    const request = new URL(url, location.origin); request.searchParams.set('page', page);
-    const data = await json(request.pathname + request.search, signal);
-    if (!Array.isArray(data.items) || data.items.length > 100 || !Number.isSafeInteger(data.total) || data.total < 0
-      || typeof data.hasNext !== 'boolean' || total !== undefined && total !== data.total) throw new Error('Node inventory changed or is incomplete. Refresh to retry.');
-    total = data.total;
-    for (const node of data.items) {
-      const name = node.metadata?.name;
-      if (!name || names.has(name)) throw new Error('Node inventory changed or is incomplete. Refresh to retry.');
-      names.add(name); items.push(node);
-    }
-    if (!data.hasNext) {
-      if (items.length !== total) throw new Error('Node inventory changed or is incomplete. Refresh to retry.');
-      return {items, total};
-    }
-    if (!data.items.length || items.length >= total) break;
+  const data = await json(url, signal);
+  const names = new Set();
+  if (!Array.isArray(data.items) || data.items.length !== data.total || data.hasNext) {
+    throw new Error('Node inventory is incomplete. Refresh to retry.');
   }
-  throw new Error('Node inventory exceeds the dashboard limit or is incomplete.');
+  for (const node of data.items) {
+    const name = node.metadata?.name;
+    if (!name || names.has(name)) throw new Error('Node inventory is incomplete. Refresh to retry.');
+    names.add(name);
+  }
+  return data;
 }
 async function loadConnections() {
   if (catalogController) return;
@@ -215,18 +206,19 @@ async function actOnSession(row, action, connectionId) {
   if (['close','delete'].includes(action) && !confirm(`${sessionCommands[action]} session “${id}”?${action === 'delete' ? ' Its task history will be removed.' : ' It will no longer accept tasks.'}`)) return;
   if (revision !== previousRevision || state.connectionId !== connectionId || state.action) return;
   revision++; pollController?.abort(); state.loading = false;
-  const generation = revision;
   const controller = new AbortController(); actionController = controller;
+  // A filter or page change invalidates reads, but the POST still owns cleanup.
+  const current = () => actionController === controller && !controller.signal.aborted;
   state.action = action; delete state.errors.action; render();
   try {
     const response = await fetch(`/api/connections/${encodeURIComponent(connectionId)}/sessions/${encodeURIComponent(id)}/actions/${action}`, {method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'Unable to change session. Refresh and retry.');
-    if (generation === revision) {pageCache.clear(); state.pages = {};}
+    if (current()) {pageCache.clear(); state.pages = {};}
   } catch (error) {
-    if (generation === revision) state.errors.action = error.name === 'TimeoutError' ? 'Action timed out. Refresh before retrying.' : error.message;
+    if (current()) state.errors.action = error.name === 'TimeoutError' ? 'Action timed out. Refresh before retrying.' : error.message;
   } finally {
-    if (generation === revision) {state.action = null; render(); refresh();}
+    if (current()) {actionController = null; state.action = null; render(); refresh();}
   }
 }
 

@@ -122,12 +122,15 @@ async fn api_error(cli: &Cli, error: kube::Error) -> Error {
     }
     error.into()
 }
-// JSON Merge Patch must explicitly clear unavailable inventory fields.
+// JSON Merge Patch must explicitly clear every absent optional status field.
 fn status_merge_patch(status: &flame_api::FlameWorkerStatus) -> serde_json::Value {
     let mut patch = json!({"status": status});
+    patch["status"]["installedVersion"] = json!(status.installed_version);
+    patch["status"]["hostname"] = json!(status.hostname);
     patch["status"]["capacity"] = json!(status.capacity);
     patch["status"]["usage"] = json!(status.usage);
     patch["status"]["pciDevices"] = json!(status.pci_devices);
+    patch["status"]["objectCache"] = json!(status.object_cache);
     patch
 }
 
@@ -281,6 +284,29 @@ async fn main() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_patch_clears_optional_service_and_identity_fields() {
+        let mut status = flame_api::FlameWorkerStatus {
+            installed_version: Some("v0.8.0".into()),
+            hostname: Some("worker-one".into()),
+            object_cache: Some(flame_api::HostServiceStatus {
+                active_state: "active".into(),
+                sub_state: "running".into(),
+                message: String::new(),
+            }),
+            ..Default::default()
+        };
+        let active = status_merge_patch(&status);
+        assert_eq!(active["status"]["objectCache"]["activeState"], "active");
+        status.object_cache = None;
+        status.installed_version = None;
+        status.hostname = None;
+        let stopped = status_merge_patch(&status);
+        for key in ["objectCache", "installedVersion", "hostname"] {
+            assert!(stopped["status"].get(key).unwrap().is_null(), "{key}");
+        }
+    }
 
     #[test]
     fn capacity_merge_patch_clears_unknown_members_without_losing_other_status() {

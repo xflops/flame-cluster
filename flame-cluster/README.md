@@ -68,6 +68,9 @@ and `CONSOLE_BIND` defaults to `127.0.0.1:3000`. HTTPS uses native roots unless
 `FLAME_CA_FILE` provides public CA trust. `FLAME_CERT_FILE` and `FLAME_KEY_FILE`
 together configure mTLS; `FLAME_TLS_DOMAIN` overrides the server name. Partial
 client identities and TLS settings on an HTTP endpoint are rejected.
+The backend checks mounted TLS files before each FLM request and replaces
+the connection when their contents change. An unreadable file fails the request.
+In-flight calls keep their original connection.
 
 Standalone join files use `FLAME_JOIN_TOKEN_FILE` and `FLAME_JOIN_EXPIRY_FILE`
 together. File catalog entries can use corresponding `joinTokenFile` and
@@ -86,6 +89,7 @@ or client-config Secrets require the corresponding scoped Kubernetes identity.
 - `GET /api/connections/{id}/join`: selected join command and expiration.
 - `GET /api/connections/{id}/flame.yaml`: selected client YAML as a `flame.yaml` attachment.
 - `GET /api/connections/{id}/nodes`: namespace-scoped FlameWorkers filtered by the selected Flame, with raw resource fields plus `readiness` (Pending, Ready, Not ready, Disabled, or Deleting).
+- `GET /api/connections/{id}/nodes/snapshot` returns the selected cluster's complete Dashboard inventory in one response. Each item contains only the worker name, readiness, heartbeat, capacity, and usage. All items come from one Kubernetes list and its continuation requests.
 - `GET /api/connections/{id}/{applications|sessions|executors}`: selected FLM resources.
 - `GET /api/connections/{id}/volumes?page=1&pageSize=12`: one native `ListVolumes` page from the selected FLM, with lifecycle state, driver, capacity in bytes, and access mode. Flame versions that lack this RPC return an empty page.
 - `GET /api/connections/{id}/sessions/{session}`: native `GetSession` snapshot returned directly as `{metadata, spec, status}`, including lifecycle events in `status.events`. The wire subset excludes session common data and tokens. Missing sessions return 404; upstream failures stay generic. This route does not fetch tasks.

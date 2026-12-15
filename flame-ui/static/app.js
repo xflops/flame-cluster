@@ -66,6 +66,7 @@ function selectConnection(id) {
   pageCache.clear();
   Object.assign(state, {connectionId: id, connection: null, join: null, downloading: false, downloadStatus: '', pages: {}, filter: '', page: 0, loading: false, errors: {}, lastUpdate: null, drawer: null, action: null});
   $('#details').close(); $('#detail-content').replaceChildren();
+  $('#content').replaceChildren();
   render(); refresh();
 }
 function restorePage() {
@@ -175,8 +176,8 @@ const volumeAccess = row => row.readOnly === true ? 'Read-only' : row.readOnly =
 const serviceState = value => typeof value === 'string' && value ? value[0].toUpperCase() + value.slice(1) : value;
 const empty = (title, description, kind = state.view) => `<div class="empty">${icon(kind)}<h3>${e(title)}</h3><p>${e(description)}</p></div>`;
 function table(headers, rows) { return `<div class="table-wrap"><table><thead><tr>${headers.map(header => `<th scope="col">${e(header)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`; }
-function resourceLink(row, index, subtitle = '', kind = state.view) {
-  return `<button class="row-link" data-row="${index}"><span class="resource-icon">${icon(kind)}</span><span>${e(nameOf(row))}${subtitle ? `<span class="secondary">${e(subtitle)}</span>` : ''}</span></button>`;
+function resourceLink(row, subtitle = '', kind = state.view) {
+  return `<button class="row-link" data-row><span class="resource-icon">${icon(kind)}</span><span>${e(nameOf(row))}${subtitle ? `<span class="secondary">${e(subtitle)}</span>` : ''}</span></button>`;
 }
 function sessionProgress(status, detailed = false) {
   if (!status) return '<span class="dim">Progress unavailable</span>';
@@ -195,9 +196,9 @@ function sessionProgress(status, detailed = false) {
 }
 
 const sessionCommands = {suspend:'Suspend',close:'Close',resume:'Resume',delete:'Delete'};
-function sessionActions(row, index) {
+function sessionActions(row) {
   const allowed = {0:['suspend','close'],1:['delete'],3:['resume']}[row.status?.state] || [];
-  return `<div class="session-actions"><button class="button small subtle" data-row="${index}">View</button>${allowed.map(action => `<button class="button small" data-action="${action}" data-index="${index}" ${state.action ? 'disabled' : ''}>${sessionCommands[action]}</button>`).join('')}</div>`;
+  return `<div class="session-actions"><button class="button small subtle" data-row>View</button>${allowed.map(action => `<button class="button small" data-action="${action}" ${state.action ? 'disabled' : ''}>${sessionCommands[action]}</button>`).join('')}</div>`;
 }
 async function actOnSession(row, action, connectionId) {
   if (state.action || !connectionId || connectionId !== state.connectionId) return;
@@ -209,16 +210,24 @@ async function actOnSession(row, action, connectionId) {
   const controller = new AbortController(); actionController = controller;
   // A filter or page change invalidates reads, but the POST still owns cleanup.
   const current = () => actionController === controller && !controller.signal.aborted;
-  state.action = action; delete state.errors.action; render();
+  state.action = action; delete state.errors.action; renderData();
   try {
     const response = await fetch(`/api/connections/${encodeURIComponent(connectionId)}/sessions/${encodeURIComponent(id)}/actions/${action}`, {method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'Unable to change session. Refresh and retry.');
-    if (current()) {pageCache.clear(); state.pages = {};}
+    if (current()) {
+      pageCache.clear();
+      // Leave the disabled rows visible until the new session list arrives.
+      delete state.pages.sessions;
+    }
   } catch (error) {
     if (current()) state.errors.action = error.name === 'TimeoutError' ? 'Action timed out. Refresh before retrying.' : error.message;
   } finally {
-    if (current()) {actionController = null; state.action = null; render(); refresh();}
+    if (current()) {
+      actionController = null; state.action = null;
+      if (state.errors.action) renderData();
+      refresh();
+    }
   }
 }
 
@@ -226,7 +235,7 @@ async function downloadClientConfig(connectionId) {
   if (state.downloading || state.view !== 'settings' || connectionId !== state.connectionId) return;
   const generation = revision, controller = new AbortController();
   downloadController = controller;
-  state.downloading = true; state.downloadStatus = ''; render();
+  state.downloading = true; state.downloadStatus = ''; renderData();
   const current = () => generation === revision && state.connectionId === connectionId && state.view === 'settings';
   try {
     const response = await fetch(`/api/connections/${encodeURIComponent(connectionId)}/flame.yaml`, {
@@ -244,7 +253,7 @@ async function downloadClientConfig(connectionId) {
     if (current() && !controller.signal.aborted) state.downloadStatus = error.name === 'TimeoutError'
       ? 'Download timed out. Try again.' : 'Unable to download flame.yaml. Refresh and try again.';
   } finally {
-    if (current()) {state.downloading = false; render();}
+    if (current()) {state.downloading = false; renderData();}
   }
 }
 
@@ -281,79 +290,159 @@ function render() {
   const filter = $('#status-filter');
   filter.innerHTML = '<option value="">All states</option>' + view.states.map(s => `<option>${e(s)}</option>`).join('');
   filter.value = state.filter;
-  $('#auto-refresh').textContent = state.auto ? 'Auto-refresh on' : 'Auto-refresh off';
+  renderData();
+}
+
+function setText(selector, value) {
+  const element = $(selector);
+  if (element.textContent !== value) element.textContent = value;
+}
+
+function renderStatus() {
+  setText('#auto-refresh', state.auto ? 'Auto-refresh on' : 'Auto-refresh off');
   $('#auto-refresh').setAttribute('aria-pressed', String(state.auto));
-  $('#refresh').disabled = state.loading;
-  $('#updated').textContent = state.lastUpdate ? `Updated ${state.lastUpdate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Connecting…';
+  $('#refresh').setAttribute('aria-disabled', String(state.loading));
+  setText('#updated', state.lastUpdate ? `Updated ${state.lastUpdate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Connecting…');
   const errors = Object.entries(state.errors), data = state.pages[state.view];
   $('#notice').hidden = !errors.length;
-  $('#notice').textContent = errors.length ? `${errors.map(([key, value]) => `${key}: ${value}`).join(' · ')}${data ? ' Displaying the last successful data where available.' : ''}` : '';
+  setText('#notice', errors.length ? `${errors.map(([key, value]) => `${key}: ${value}`).join(' · ')}${data ? ' Displaying the last successful data where available.' : ''}` : '');
   const dot = $('#connection-dot');
   dot.className = `live-dot ${errors.length ? 'bad' : state.lastUpdate ? 'good' : ''}`;
   dot.title = errors.length ? 'Some data is unavailable' : state.lastUpdate ? 'Connected' : 'Connecting';
+}
+
+// Patch the live content only. Keeping unchanged descendants mounted preserves
+// keyboard focus, text selection, and scroll offsets in tables and settings.
+function patchChildren(parent, incoming) {
+  const children = [...incoming.childNodes];
+  children.forEach((next, index) => {
+    const current = parent.childNodes[index];
+    if (!current) { parent.append(next); return; }
+    if (current.isEqualNode(next)) return;
+    if (current.nodeName !== next.nodeName || current.dataset?.action !== next.dataset?.action) {
+      current.replaceWith(next);
+      return;
+    }
+    if (next.nodeType === Node.TEXT_NODE) { current.data = next.data; return; }
+    for (const name of current.getAttributeNames()) {
+      if (!next.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const {name, value} of next.attributes) {
+      if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+    }
+    patchChildren(current, next);
+  });
+  while (parent.childNodes.length > children.length) parent.lastChild.remove();
+}
+
+function updateContent(html, rows) {
+  const content = $('#content'), template = document.createElement('template');
+  template.innerHTML = html;
+  const next = template.content;
+  if (rows) {
+    const tbody = content.querySelector('tbody');
+    const incoming = [...next.querySelector('tbody').rows];
+    incoming.forEach((tr, index) => {
+      const row = rows[index];
+      tr.dataset.key = idOf(row) || row.id || nameOf(row);
+    });
+    // Match by resource identity before comparing cells. A new first row
+    // must not repurpose an existing session's focused action button.
+    if (tbody) {
+      const existing = new Map([...tbody.rows].map(tr => [tr.dataset.key, tr]));
+      const keys = new Set(incoming.map(tr => tr.dataset.key));
+      for (const [key, tr] of existing) if (!keys.has(key)) tr.remove();
+      incoming.forEach((tr, index) => {
+        const current = existing.get(tr.dataset.key), before = tbody.rows[index] || null;
+        if (!current) tbody.insertBefore(tr.cloneNode(true), before);
+        else if (current !== before) {
+          if (tbody.moveBefore) tbody.moveBefore(current, before);
+          else tbody.insertBefore(current, before);
+        }
+      });
+    }
+  }
+  patchChildren(content, next);
+}
+
+function renderData() {
+  renderStatus();
+  const data = state.pages[state.view], errors = Object.keys(state.errors);
   if (!state.connectionId) {
-    $('#content').innerHTML = empty(state.errors.connections ? 'Unable to load Flame connections' : 'Loading Flames', state.errors.connections || 'Reading configured Flame connections…');
+    updateContent(empty(state.errors.connections ? 'Unable to load Flame connections' : 'Loading Flames', state.errors.connections || 'Reading configured Flame connections…'));
     $('#previous').disabled = true; $('#next').disabled = true;
     return;
   }
-  if (settings) {
+  if (state.view === 'settings') {
+    const selected = state.connections.find(connection => connection.id === state.connectionId);
     const configuration = state.connection?.configuration || window.FLAME_CLUSTER_CONFIGS?.[state.connectionId];
-    $('#content').innerHTML = state.connection
+    let cards = state.connection
       ? `<section class="settings-card" aria-label="Cluster configuration"><h3>Cluster configuration</h3><p class="mono">flame-cluster.yaml</p><pre><code id="cluster-config">${e(configuration ? JSON.stringify(configuration, null, 2) : 'Cluster configuration is unavailable.')}</code></pre></section>`
       : empty(errors.length ? 'Unable to load settings' : 'Connecting to Flame', errors.length ? 'Refresh to retry.' : 'Connection settings will appear here shortly.');
     const clientConfigAvailable = state.connection?.clientConfigAvailable ?? selected?.clientConfigAvailable;
-    $('#content').insertAdjacentHTML('beforeend', `<section class="settings-card" aria-label="Client configuration"><h3>Client configuration</h3><p>${clientConfigAvailable
+    cards += `<section class="settings-card" aria-label="Client configuration"><h3>Client configuration</h3><p>${clientConfigAvailable
       ? `Download the Flame client configuration for ${e(selected?.namespace || selected?.displayName || state.connectionId)}.`
-      : 'Client configuration is unavailable for this Flame.'}</p><button class="button" id="download-config" ${!clientConfigAvailable || state.downloading ? 'disabled' : ''}>${state.downloading ? 'Downloading…' : 'Download flame.yaml'}</button><p id="download-status" role="status">${e(state.downloadStatus)}</p></section>`);
+      : 'Client configuration is unavailable for this Flame.'}</p><button class="button" id="download-config" ${!clientConfigAvailable || state.downloading ? 'disabled' : ''}>${state.downloading ? 'Downloading…' : 'Download flame.yaml'}</button><p id="download-status" role="status">${e(state.downloadStatus)}</p></section>`;
     const downloadConnectionId = state.connectionId;
-    $('#download-config').addEventListener('click', () => downloadClientConfig(downloadConnectionId));
     const join = state.join && Date.parse(state.join.expiresAt) > Date.now() ? state.join : null;
-    $('#content').insertAdjacentHTML('beforeend', `<section class="settings-card" aria-label="Join a node"><h3>Join a node</h3><p>Run this command on the worker host. It downloads the installer; Flmlet installs and configures its Flame runtime.</p>${join
+    cards += `<section class="settings-card" aria-label="Join a node"><h3>Join a node</h3><p>Run this command on the worker host. It downloads the installer; Flmlet installs and configures its Flame runtime.</p>${join
       ? `<pre><code id="join-command">${e(join.command)}</code></pre><p>Expires ${e(new Date(join.expiresAt).toLocaleString())}. Refresh to get the latest command.</p><button class="button" id="copy-join">Copy join command</button><span id="copy-status" role="status"></span>`
-      : `<p>${e(state.errors.join || (state.loading ? 'Loading join command…' : 'Join command unavailable. Refresh to retry.'))}</p>`}</section>`);
-    $('#copy-join')?.addEventListener('click', async () => {
+      : `<p>${e(state.errors.join || (state.loading ? 'Loading join command…' : 'Join command unavailable. Refresh to retry.'))}</p>`}</section>`;
+    updateContent(cards);
+    $('#download-config').onclick = () => downloadClientConfig(downloadConnectionId);
+    const copy = $('#copy-join');
+    if (copy) copy.onclick = async () => {
       if (state.join !== join || state.view !== 'settings') return;
       const status = $('#copy-status');
       if (Date.parse(join.expiresAt) <= Date.now()) { status.textContent = 'Command expired. Refresh to get a new command.'; return; }
       try { await navigator.clipboard.writeText(join.command); status.textContent = 'Copied'; }
       catch { status.textContent = 'Select and copy the command above.'; }
-    });
+    };
     return;
   }
-  if (dashboard) {
-    $('#content').innerHTML = data ? dashboardContent(data.items) : empty(errors.length ? 'Unable to load dashboard' : 'Loading dashboard', errors.length ? 'Refresh to retry. No partial node totals are shown.' : 'Reading reported node inventory…');
+  if (state.view === 'dashboard') {
+    updateContent(data ? dashboardContent(data.items) : empty(errors.length ? 'Unable to load dashboard' : 'Loading dashboard', errors.length ? 'Refresh to retry. No partial node totals are shown.' : 'Reading reported node inventory…'));
     return;
   }
   const rows = data?.items || [], total = data?.total ?? rows.length;
-  $('#row-count').textContent = data ? f(total) : '—';
+  setText('#row-count', data ? f(total) : '—');
   $('#previous').disabled = state.page === 0 || !data;
   $('#next').disabled = !data?.hasNext;
-  $('#page-number').textContent = `Page ${state.page + 1} of ${Math.max(1, Math.ceil(total / pageSize))}`;
-  $('#table-caption').textContent = rows.length ? `Showing ${state.page * pageSize + 1}–${Math.min(state.page * pageSize + rows.length, total)} of ${f(total)} ${state.view}` : `0 ${state.view}`;
+  setText('#page-number', `Page ${state.page + 1} of ${Math.max(1, Math.ceil(total / pageSize))}`);
+  setText('#table-caption', rows.length ? `Showing ${state.page * pageSize + 1}–${Math.min(state.page * pageSize + rows.length, total)} of ${f(total)} ${state.view}` : `0 ${state.view}`);
   if (!data) {
-    $('#content').innerHTML = empty(errors.length ? 'Unable to load data' : 'Connecting to Flame', errors.length ? 'Refresh to retry.' : 'Live data will appear here shortly.'); return;
+    updateContent(empty(errors.length ? 'Unable to load data' : 'Connecting to Flame', errors.length ? 'Refresh to retry.' : 'Live data will appear here shortly.')); return;
   }
   if (!rows.length) {
-    $('#content').innerHTML = empty(state.filter ? 'No matching resources' : `No ${state.view} yet`, state.filter ? 'Try a different state filter.' : state.view === 'nodes' ? 'Nodes appear here when they enroll. Open Settings for the node join command.' : 'Resources will appear here when they are registered with Flame.'); return;
+    updateContent(empty(state.filter ? 'No matching resources' : `No ${state.view} yet`, state.filter ? 'Try a different state filter.' : state.view === 'nodes' ? 'Nodes appear here when they enroll. Open Settings for the node join command.' : 'Resources will appear here when they are registered with Flame.')); return;
   }
-  const displayed = rows;
+  let html;
   if (state.view === 'applications') {
-    $('#content').innerHTML = table(['Application name', 'Status', 'Runtime', 'Created', 'Command', ''], displayed.map((row, i) => `<tr><td>${resourceLink(row, i, row.spec?.description)}</td><td>${badge(stateOf(row, 'applications'))}</td><td><span class="tag">${shim(row.spec?.shim)}</span></td><td>${date(row.status?.creation_time)}</td><td class="command mono" title="${e(row.spec?.command)}">${e(row.spec?.command)}</td><td class="chevron">›</td></tr>`));
+    html = table(['Application name', 'Status', 'Runtime', 'Created', 'Command', ''], rows.map(row => `<tr><td>${resourceLink(row, row.spec?.description)}</td><td>${badge(stateOf(row, 'applications'))}</td><td><span class="tag">${shim(row.spec?.shim)}</span></td><td>${date(row.status?.creation_time)}</td><td class="command mono" title="${e(row.spec?.command)}">${e(row.spec?.command)}</td><td class="chevron">›</td></tr>`));
   } else if (state.view === 'sessions') {
-    $('#content').innerHTML = table(['Session', 'State', 'Application', 'Task progress', 'Created', 'Actions'], displayed.map((row, i) => `<tr><td>${resourceLink(row, i)}</td><td>${badge(stateOf(row, 'sessions'))}</td><td>${e(row.spec?.application)}</td><td>${sessionProgress(row.status)}</td><td>${date(row.status?.creation_time)}</td><td>${sessionActions(row, i)}</td></tr>`));
+    html = table(['Session', 'State', 'Application', 'Task progress', 'Created', 'Actions'], rows.map(row => `<tr><td>${resourceLink(row)}</td><td>${badge(stateOf(row, 'sessions'))}</td><td>${e(row.spec?.application)}</td><td>${sessionProgress(row.status)}</td><td>${date(row.status?.creation_time)}</td><td>${sessionActions(row)}</td></tr>`));
   } else if (state.view === 'volumes') {
-    $('#content').innerHTML = table(['Volume', 'State', 'Driver', 'Capacity', 'Access'], displayed.map((row, i) => `<tr><td>${resourceLink(row, i)}</td><td>${badge(stateOf(row, 'volumes'))}</td><td>${e(row.driver)}</td><td>${volumeCapacity(row.capacity)}</td><td>${volumeAccess(row)}</td></tr>`));
+    html = table(['Volume', 'State', 'Driver', 'Capacity', 'Access'], rows.map(row => `<tr><td>${resourceLink(row)}</td><td>${badge(stateOf(row, 'volumes'))}</td><td>${e(row.driver)}</td><td>${volumeCapacity(row.capacity)}</td><td>${volumeAccess(row)}</td></tr>`));
   } else if (state.view === 'nodes') {
-    $('#content').innerHTML = table(['Node', 'Status', 'Capacity', 'Address', 'Runtime', 'Executor limit', 'Heartbeat'], displayed.map((row, i) =>
-      `<tr><td>${resourceLink(row, i, row.status?.hostname !== nameOf(row) ? row.status?.hostname : undefined)}</td><td>${readiness(stateOf(row, 'nodes'))}</td><td>${nodeCapacity(row)}</td><td>${e(row.spec?.address)}</td><td>${e(workerRuntimes(row))}</td><td>${e(row.spec?.maxExecutors)}</td><td>${date(row.status?.lastHeartbeatTime)}</td></tr>`
+    html = table(['Node', 'Status', 'Capacity', 'Address', 'Runtime', 'Executor limit', 'Heartbeat'], rows.map(row =>
+      `<tr><td>${resourceLink(row, row.status?.hostname !== nameOf(row) ? row.status?.hostname : undefined)}</td><td>${readiness(stateOf(row, 'nodes'))}</td><td>${nodeCapacity(row)}</td><td>${e(row.spec?.address)}</td><td>${e(workerRuntimes(row))}</td><td>${e(row.spec?.maxExecutors)}</td><td>${date(row.status?.lastHeartbeatTime)}</td></tr>`
     ));
   } else {
-    $('#content').innerHTML = table(['Executor', 'State', 'Node', 'Application', 'Session', 'CPU', 'Memory', ''], displayed.map((row, i) => `<tr><td>${resourceLink(row, i, '', 'executors')}</td><td>${badge(stateOf(row, 'executors'))}</td><td>${e(row.spec?.node)}</td><td>${e(row.spec?.application)}</td><td class="mono">${e(row.status?.session_id)}</td><td>${f(row.spec?.resreq?.cpu)}</td><td>${bytes(row.spec?.resreq?.memory)}</td><td class="chevron">›</td></tr>`));
+    html = table(['Executor', 'State', 'Node', 'Application', 'Session', 'CPU', 'Memory', ''], rows.map(row => `<tr><td>${resourceLink(row, '', 'executors')}</td><td>${badge(stateOf(row, 'executors'))}</td><td>${e(row.spec?.node)}</td><td>${e(row.spec?.application)}</td><td class="mono">${e(row.status?.session_id)}</td><td>${f(row.spec?.resreq?.cpu)}</td><td>${bytes(row.spec?.resreq?.memory)}</td><td class="chevron">›</td></tr>`));
   }
-  const displayedConnectionId = state.connectionId;
-  document.querySelectorAll('[data-action]').forEach(button => button.addEventListener('click', () => actOnSession(displayed[Number(button.dataset.index)], button.dataset.action, displayedConnectionId)));
-  document.querySelectorAll('[data-row]').forEach(button => button.addEventListener('click', () => openDetails(displayed[Number(button.dataset.row)])));
+  updateContent(html, rows);
 }
+
+// Retained buttons must use the latest response, even after a reorder.
+$('#content').addEventListener('click', event => {
+  const button = event.target.closest('button[data-action], button[data-row]');
+  if (!button) return;
+  const row = state.pages[state.view]?.items[button.closest('tr').sectionRowIndex];
+  if (!row) return;
+  if (button.dataset.action) actOnSession(row, button.dataset.action, state.connectionId);
+  else openDetails(row);
+});
+
 async function json(url, signal) {
   const response = await fetch(url, { signal, headers: { Accept: 'application/json' } });
   const data = await response.json();
@@ -366,7 +455,7 @@ async function refresh() {
   const generation = revision, controller = new AbortController();
   pollController = controller;
   const timer = setTimeout(() => controller.abort(), 22000);
-  state.loading = true; render();
+  state.loading = true; renderStatus();
   async function load(key, url, apply, read = json) {
     try {
       const data = await read(url, controller.signal);
@@ -377,13 +466,13 @@ async function refresh() {
         pageCache.delete(url); pageCache.set(url, { data, receivedAt });
         if (pageCache.size > 24) pageCache.delete(pageCache.keys().next().value);
       }
-      render();
     } catch (error) {
       if (generation !== revision) return;
       if (key === 'join') state.join = null;
       state.errors[key] = error.name === 'AbortError' ? 'Request timed out' : error.message;
-      render();
     }
+    if (key === 'connection' && state.view !== 'settings') renderStatus();
+    else renderData();
   }
   const view = state.view;
   await Promise.allSettled([
@@ -397,11 +486,12 @@ async function refresh() {
   if (data && state.page && state.page * pageSize >= data.total) {
     state.page = Math.max(0, Math.ceil(data.total / pageSize) - 1); delete state.pages[state.view]; refresh(); return;
   }
-  render();
+  if (state.view === 'settings') renderData();
+  else renderStatus();
 }
 function queryChanged() {
   revision++; pollController?.abort(); state.loading = false;
-  restorePage(); render(); refresh();
+  restorePage(); renderData(); refresh();
 }
 const properties = rows => `<dl class="properties">${rows.map(([label, value]) => `<dt>${e(label)}</dt><dd>${e(value)}</dd>`).join('')}</dl>`;
 function openDetails(row) {
@@ -543,7 +633,7 @@ function route() {
 $('#status-filter').addEventListener('change', event => { state.filter = event.target.value; state.page = 0; queryChanged(); });
 $('#connection-name').addEventListener('change', event => selectConnection(event.target.value));
 $('#refresh').addEventListener('click', refresh);
-$('#auto-refresh').addEventListener('click', () => { state.auto = !state.auto; render(); });
+$('#auto-refresh').addEventListener('click', () => { state.auto = !state.auto; renderStatus(); });
 $('#previous').addEventListener('click', () => { state.page--; queryChanged(); });
 $('#next').addEventListener('click', () => { state.page++; queryChanged(); });
 $('#close-details').addEventListener('click', () => $('#details').close());

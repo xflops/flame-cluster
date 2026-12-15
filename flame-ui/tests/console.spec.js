@@ -90,10 +90,13 @@ test('root is the console and reads only its active Flame resource',async({page}
   await expect(page.getByRole('heading',{name:'Applications',exact:true,level:1})).toBeVisible();
   await expect(clusters.locator('option')).toHaveText(['Training Flame']);
   await expect(clusters).toHaveValue('training');
-  await expect(page.locator('#breadcrumb-home')).toHaveAttribute('href','/');
+  const shell=await page.locator('main').elementHandle();
   await page.locator('#breadcrumb-home').click();
   await expect(page).toHaveURL(/\/#\/dashboard$/);
   await expect(page.getByRole('heading',{name:'Dashboard',exact:true,level:1})).toBeVisible();
+  expect(await shell.evaluate(el=>el.isConnected)).toBe(true);
+  await expect(page.locator('.brand')).toHaveAttribute('href','#/dashboard');
+  expect(paths.filter(path=>path==='/api/connections')).toHaveLength(1);
 });
 const cpuUsage=page=>page.getByRole('region',{name:'CPU usage',exact:true}).locator('.metric-value');
 test('dashboard reads 101 workers in a single snapshot and keeps cluster usage separate',async({page})=>{
@@ -130,8 +133,12 @@ test('dashboard refreshes current readings and refuses incomplete inventories',a
   const node=structuredClone(inventory.nodes[0]);node.status.lastHeartbeatTime=new Date(now).toISOString();node.status.usage={cpuPercent:8};
   await fixture(page,{inventories:{training:{...inventory,nodes:[node]}}});await page.goto('/');
   await expect(cpuUsage(page)).toHaveText('8%');
+  const value=await cpuUsage(page).elementHandle();
+  const selected=await page.locator('#connection-name option:checked').elementHandle();
   await page.unroute('**/api/**');node.status.usage.cpuPercent=12;await fixture(page,{inventories:{training:{...inventory,nodes:[node]}}});await page.clock.fastForward(15000);
   await expect(cpuUsage(page)).toHaveText('12%');
+  expect(await value.evaluate(el=>el.isConnected && el.textContent)).toBe('12%');
+  expect(await selected.evaluate(el=>el.isConnected)).toBe(true);
   await page.goto('/#/nodes');await page.route('**/api/connections/training/nodes/snapshot',route=>route.fulfill({json:{items:[node],total:2,hasNext:false}}));await page.goto('/#/dashboard');
   await expect(page.locator('#notice')).toContainText('incomplete');await expect(page.locator('#notice')).toContainText('last successful data');
   await expect(cpuUsage(page)).toHaveText('12%');
@@ -179,6 +186,31 @@ test('settings shows the configured cluster without requesting a resource invent
   await expect(page.getByLabel('Filter by status')).toBeVisible();
   await expect(page.getByRole('button',{name:/flm-worker-01/})).toBeVisible();
   await expect(page.locator('#join-command')).toHaveCount(0);
+});
+test('settings refresh preserves configuration selection and copies the new join command',async({page})=>{
+  await page.clock.install();
+  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
+  const joinCommands={training:'join-first'};
+  await fixture(page,{joinCommands});await page.goto('/#/settings');
+  await expect(page.locator('#join-command')).toHaveText('join-first');
+  await expect(page.locator('#refresh')).toBeEnabled();
+  const copy=await page.locator('#copy-join').elementHandle();
+  const selection=await page.locator('#cluster-config').evaluate(el=>{
+    const range=document.createRange();
+    range.selectNodeContents(el);
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+    return window.getSelection().toString();
+  });
+  expect(selection).toContain('training-1');
+  joinCommands.training='join-second';
+  await page.clock.fastForward(15000);
+  await expect(page.locator('#join-command')).toHaveText('join-second');
+  await expect(page.locator('#refresh')).toBeEnabled();
+  expect(await page.evaluate(()=>window.getSelection().toString())).toBe(selection);
+  await copy.click();
+  await expect(page.locator('#copy-status')).toHaveText('Copied');
+  expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe('join-second');
 });
 test('settings does not offer unavailable or expired join commands',async({page})=>{
   await fixture(page,{joinFail:true});await page.goto('/#/settings');
@@ -239,6 +271,55 @@ test('nodes show overall readiness and capacity with service status in details',
   await expect(capacity.locator('dt')).toHaveText(['Total GPU','Total CPU','Total memory']);
   await expect(capacity.locator('dd')).toHaveText(['0','8','16 GiB']);
 });
+test('session refresh updates progress in place and keeps controls bound to the session after reordering',async({page})=>{
+  await page.setViewportSize({width:540,height:800});
+  await page.clock.install();
+  await fixture(page);
+  const session=structuredClone(inventory.sessions[0]),items=[session];
+  await page.route('**/api/connections/training/sessions?*',route=>route.fulfill({
+    json:{items,total:items.length,page:1,pageSize:12,hasNext:false}
+  }));
+  await page.goto('/#/sessions');
+  const link=page.getByRole('button',{name:'session-42',exact:true});
+  const row=page.getByRole('row').filter({has:link});
+  await expect(row).toContainText('16 / 21 completed');
+  await expect(page.locator('#refresh')).toBeEnabled();
+  await link.focus();
+  const nav=await page.locator('#navigation [aria-current]').elementHandle();
+  const button=await link.elementHandle();
+  const wrapper=await page.locator('#content .table-wrap').elementHandle();
+  const scroll=await wrapper.evaluate(el=>{el.scrollLeft=64;return el.scrollLeft});
+  expect(scroll).toBeGreaterThan(0);
+
+  items.unshift({...structuredClone(session),metadata:{id:'session-43'}});
+  Object.assign(session.status,{running:1,succeed:17});
+  await page.clock.fastForward(15000);
+  await expect(row).toContainText('17 / 21 completed');
+  await expect(page.locator('#content tbody tr').first()).toContainText('session-43');
+  await expect(page.locator('#refresh')).toBeEnabled();
+  expect(await nav.evaluate(el=>el.isConnected)).toBe(true);
+  expect(await button.evaluate(el=>el===document.activeElement)).toBe(true);
+  expect(await wrapper.evaluate(el=>el.isConnected && el.scrollLeft)).toBe(scroll);
+
+  Object.assign(session.status,{running:0,succeed:18});
+  await page.getByRole('button',{name:'Refresh data'}).click();
+  await expect(row).toContainText('18 / 21 completed');
+  await expect(page.locator('#refresh')).toBeEnabled();
+  expect(await wrapper.evaluate(el=>el.isConnected && el.scrollLeft)).toBe(scroll);
+  await button.click();
+  await expect(page.locator('#detail-title')).toHaveText('session-42');
+  await expect(page.locator('#session-summary')).toContainText('flmping');
+  await page.locator('#tasks-next').click();
+  await expect(page.locator('#tasks')).toContainText('Page 2');
+  const task=await page.locator('#tasks tbody tr').first().elementHandle();
+  items.shift();
+  await page.clock.fastForward(15000);
+  await expect(page.locator('#content tbody tr')).toHaveCount(1);
+  await expect(page.getByRole('dialog')).toBeVisible();
+  expect(await task.evaluate(el=>el.isConnected)).toBe(true);
+  await expect(page.locator('#tasks')).toContainText('Page 2');
+});
+
 test('session task drawer retains task paging and progress',async({page})=>{
   const session=structuredClone(inventory.sessions[0]);
   Object.assign(session.spec,{min_instances:2,max_instances:6,batch_size:3,resreq:{gpu:0,cpu:4,memory:2*1024**3}});

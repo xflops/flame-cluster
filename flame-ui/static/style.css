@@ -33,7 +33,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible {
   outline:3px solid #93b4ff;
   outline-offset:3px
 }
-button:disabled {
+button:disabled,button[aria-disabled=true] {
   cursor:default;
   opacity:.4
 }
@@ -306,7 +306,7 @@ h1 {
   white-space:nowrap;
   transition:background .15s
 }
-.button:hover:not(:disabled) {
+.button:hover:not(:disabled):not([aria-disabled=true]) {
   background:#f1f5fc;
   border-color:#cbd7e9
 }

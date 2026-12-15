@@ -9,7 +9,7 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Flame Console home"><img src="/flame-logo.png" alt="" width="33" height="36"><span>Flame <span class="brand-console">Console</span></span></a>
+    <a class="brand" href="#/dashboard" aria-label="Flame Console home"><img src="/flame-logo.png" alt="" width="33" height="36"><span>Flame <span class="brand-console">Console</span></span></a>
     <div class="cluster-control"><label class="cluster-label" for="connection-name">FLAME</label><select id="connection-name" aria-label="Cluster" disabled><option>Connecting…</option></select><span class="live-dot" id="connection-dot" title="Connecting"></span></div>
   </header>
   <div class="shell">
@@ -18,7 +18,7 @@
       <div class="sidebar-bottom"><span class="flame-wordmark">Flame</span><p>Elastic compute.<br>One place to see it all.</p><a href="https://xflops.io" target="_blank" rel="noreferrer">xflops.io <span aria-hidden="true">↗</span></a></div>
     </aside>
     <main id="main" tabindex="-1">
-      <div class="breadcrumb"><a id="breadcrumb-home" href="/">Console</a><span id="breadcrumb-detail"></span></div>
+      <div class="breadcrumb"><a id="breadcrumb-home" href="#/dashboard">Console</a><span id="breadcrumb-detail"></span></div>
       <div class="page-heading"><div><h1 id="page-title">Dashboard</h1><p id="page-description">Node readiness and reported capacity for your cluster.</p></div><div class="page-tools"><span id="updated" class="updated">Connecting…</span><button id="auto-refresh" class="button subtle" aria-pressed="true">Auto-refresh on</button><button id="refresh" class="button" aria-label="Refresh data"><span aria-hidden="true">↻</span> Refresh</button></div></div>
       <div id="notice" class="notice" role="status" hidden></div>
       <section class="data-panel" aria-label="Resource data">

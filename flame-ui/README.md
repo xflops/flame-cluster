@@ -7,6 +7,11 @@ Switching clusters preserves the resource view while clearing pages, filters,
 drawers, pending requests, and credentials from the previous Flame.
 
 Navigation is Dashboard, Nodes, Executors, Applications, Sessions, Volumes, Settings.
+While the tab is visible, auto-refresh checks the active view every 15 seconds.
+Both automatic and manual refresh update changed data in place, preserving
+scroll position, focused controls and open detail drawers. The logo and
+Console breadcrumb open the Dashboard for the selected Flame.
+
 Dashboard reads one snapshot of the selected cluster's node readiness, capacity, and usage per refresh.
 Overview shows a circular Ready/not-ready node chart alongside the reported GPU,
 CPU, and memory capacity totals. The Current usage section below it summarizes

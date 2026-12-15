@@ -2,6 +2,7 @@ fullnameOverride: ""
 image:
   repository: docker.io/xflops/flame-operator
   tag: latest
+  digest: "" # Overrides tag when set.
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 nodeSelector: {}

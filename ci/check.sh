@@ -16,3 +16,4 @@ for script in ci/*.sh; do bash -n "$script"; done
 python3 -m py_compile ci/flamepy-app.py ci/volumes.py
 python3 ci/tests/test_setup.py
 python3 ci/tests/test_publish_release.py
+python3 ci/tests/test_publish_images.py

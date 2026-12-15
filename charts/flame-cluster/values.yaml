@@ -4,6 +4,7 @@ cluster:
   image:
     repository: docker.io/xflops/flame-cluster
     tag: latest
+    digest: "" # Overrides tag when set.
     pullPolicy: IfNotPresent
   imagePullSecrets: []
   nodeSelector: {}

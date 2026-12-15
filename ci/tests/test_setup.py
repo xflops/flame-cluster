@@ -244,9 +244,6 @@ esac
 printf 'curl %s\\n' "$*" >> "$INSTALL_TEST_LOG"
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        https://github.com/xflops/flame-cluster/releases/latest)
-            printf 'https://github.com/xflops/flame-cluster/releases/tag/%s' "$INSTALL_TEST_LATEST"
-            exit 0 ;;
         https://github.com/xflops/flame-cluster/releases/download/*)
             [ "$2" = -o ] || exit 1
             cp "$INSTALL_TEST_ASSETS/${1##*/}" "$3"
@@ -257,44 +254,83 @@ done
 exit 1
 ''')
 
-    def test_latest_pins_each_upgrade_to_one_release(self):
+    def image_manifest(self, revision):
+        self.checksums()
+        images = dict(zip(['flame-operator', 'flame-cluster', 'flame-ui'], revision))
+        with (self.artifacts / 'SHA256SUMS').open('a') as manifest:
+            for name, char in images.items():
+                manifest.write(f'# image {name} sha256:{char * 64}\n')
+        return images
+
+    def test_latest_pins_each_upgrade_to_the_manifest_digests(self):
         self.fake_downloads()
-        for tag in ['sha-' + 'a' * 40, 'sha-' + 'b' * 40]:
+        for revision in ['abc', 'def']:
+            images = self.image_manifest(revision)
             self.log.write_text('')
-            result = self.run_setup(network=True, INSTALL_TEST_LATEST=tag)
+            result = self.run_setup(network=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             operations = self.operations()
-            self.assertEqual(operations.count('/releases/latest'), 1)
             for asset in ['SHA256SUMS', 'flame-cluster-charts.tar.gz']:
-                self.assertIn(f'/releases/download/{tag}/{asset}', operations)
-            upgrades = [line for line in operations.splitlines() if 'helm upgrade' in line]
-            self.assertEqual(len(upgrades), 3)
-            for line in upgrades:
-                self.assertIn(f'image.tag={tag}', line)
+                self.assertEqual(operations.count(f'/releases/download/latest/{asset}'), 1)
+            for name, char in images.items():
+                prefix = 'cluster.' if name == 'flame-cluster' else ''
+                for command in ['template', 'upgrade --install']:
+                    invocations = [line for line in operations.splitlines() if f'helm {command} {name} ' in line]
+                    self.assertTrue(invocations)
+                    for line in invocations:
+                        self.assertIn(f'{prefix}image.digest=sha256:{char * 64}', line)
 
-    def test_pinned_release_and_custom_image_skip_latest_lookup(self):
+    def test_latest_changed_archive_aborts_before_installation(self):
         self.fake_downloads()
-        result = self.run_setup('--version', 'v1.0', '--image-tag', 'custom', network=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('/releases/latest', self.operations())
-        self.assertIn('/releases/download/v1.0/SHA256SUMS', self.operations())
-        self.assertIn('cluster.image.tag=custom', self.operations())
-
-    def test_latest_join_pins_worker_and_checksums(self):
-        self.fake_downloads()
-        tag = 'sha-' + 'c' * 40
-        result = self.run_setup(*self.worker_args(), network=True, INSTALL_TEST_LATEST=tag)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.operations().count('/releases/latest'), 1)
-        for asset in ['SHA256SUMS', 'flmlet-linux-amd64.tar.gz']:
-            self.assertIn(f'/releases/download/{tag}/{asset}', self.operations())
-
-    def test_invalid_latest_tag_aborts_before_installation(self):
-        self.fake_downloads()
-        result = self.run_setup(network=True, INSTALL_TEST_LATEST='sha-not-a-commit')
+        self.image_manifest('abc')
+        with (self.artifacts / 'flame-cluster-charts.tar.gz').open('ab') as output:
+            output.write(b'new build')
+        result = self.run_setup(network=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn('/releases/download/', self.operations())
+        self.assertIn('checksum mismatch', result.stderr)
         self.no_install()
+
+    def test_local_release_uses_manifest_digests_when_present(self):
+        self.image_manifest('abc')
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cluster.image.digest=sha256:' + 'b' * 64, self.operations())
+
+    def test_explicit_release_uses_the_requested_tag(self):
+        self.fake_downloads()
+        result = self.run_setup('--version', 'v1.0', network=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('/releases/download/v1.0/SHA256SUMS', self.operations())
+        self.assertIn('cluster.image.tag=v1.0', self.operations())
+
+    def test_latest_with_explicit_image_tag_skips_image_digests(self):
+        self.fake_downloads()
+        self.image_manifest('abc')
+        result = self.run_setup('--image-tag', 'custom', network=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cluster.image.tag=custom,cluster.image.digest= ', self.operations())
+
+    def test_latest_join_downloads_worker_and_checksums(self):
+        self.fake_downloads()
+        result = self.run_setup(*self.worker_args(), network=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for asset in ['SHA256SUMS', 'flmlet-linux-amd64.tar.gz']:
+            self.assertIn(f'/releases/download/latest/{asset}', self.operations())
+
+    def test_latest_requires_one_valid_digest_per_component(self):
+        self.fake_downloads()
+        digest = 'sha256:' + 'a' * 64
+        for entries in [[], ['bad'], [digest + ' extra'], [digest, digest]]:
+            with self.subTest(entries=entries):
+                self.checksums()
+                with (self.artifacts / 'SHA256SUMS').open('a') as manifest:
+                    manifest.write(f'# image flame-operator {digest}\n# image flame-cluster {digest}\n')
+                    for entry in entries:
+                        manifest.write(f'# image flame-ui {entry}\n')
+                result = self.run_setup(network=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('flame-ui in SHA256SUMS', result.stderr)
+                self.no_install()
 
     def test_ui_uses_rendered_management_service_name_and_http_port(self):
         values = self.root / 'service.yaml'

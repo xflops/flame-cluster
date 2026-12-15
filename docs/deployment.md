@@ -28,13 +28,19 @@ Use a kubeconfig whose server address is reachable from clients and workers:
 curl -fsSL https://xflops.io/cluster/setup.sh | sh
 ```
 
-For network installs, setup resolves `latest` once to the immutable GitHub
-release tag (`sha-<commit>`). The chart archive, checksums, and management
-images use that tag, so a new release rolls out even when only the binaries
-changed. Worker joins also download the worker archive and checksums from one
-release. Use `--version TAG` to pin a release or `--image-tag TAG` to override
-the management images. Local `--artifacts-dir` installs skip release discovery
-and default to the requested version or `latest` for the image tag.
+GitHub Releases and the three management images on Docker Hub use a single
+rolling tag, `latest`. Setup verifies the chart or worker archive against
+`SHA256SUMS` from that release. If publication changes the archive during a
+download, the checksum check stops installation. Rerun setup to fetch the
+updated release.
+
+Setup reads the operator, management service and UI image digests from the
+same manifest. A changed digest triggers a rollout even when the tag stays
+`latest`. Use `--image-tag TAG` to override all three digests. Local
+`--artifacts-dir` installs also use manifest digests when present and default
+to `latest` when absent. For direct Helm installs, `image.digest`
+(`cluster.image.digest` for the management service) takes precedence over
+`image.tag`.
 
 `--values FILE` is optional. `--kubeconfig FILE` selects a different kubeconfig;
 otherwise kubectl's current context is used. The installer derives the UI external

@@ -22,6 +22,20 @@ def render(values, template=None, check=True, overrides=()):
 
 
 class Render(unittest.TestCase):
+    def test_management_images_use_digest_when_available(self):
+        for name in ['flame-operator', 'flame-cluster', 'flame-ui']:
+            args = ['helm', 'template', name, str(CHART.parent / name), '--show-only', 'templates/deployment.yaml']
+            prefix = ''
+            if name == 'flame-cluster':
+                prefix = 'cluster.'
+                args += ['--set-string', 'flames[0].gateway.hostname=flame.example.test']
+            for digest in ['', 'sha256:' + 'a' * 64]:
+                with self.subTest(name=name, digest=digest):
+                    settings = f'{prefix}image.tag=custom,{prefix}image.digest={digest}'
+                    rendered = subprocess.run(args + ['--set-string', settings], check=True, capture_output=True, text=True)
+                    suffix = f'@{digest}' if digest else ':custom'
+                    self.assertIn(f'image: "docker.io/xflops/{name}{suffix}"', rendered.stdout)
+
     def test_volume_controller_is_opt_in_per_flame(self):
         values = {'flames': [
             {'gateway': {'hostname': 'flame.example.test'}, 'volumes': {}},

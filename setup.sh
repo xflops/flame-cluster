@@ -13,14 +13,14 @@ usage: setup.sh [options]
        setup.sh --join TOKEN [options]
        setup.sh --join --token-file FILE [options]
 
-  --version TAG             cluster release (default latest; immutable sha-* tags also work)
+  --version TAG             cluster release (default latest)
   --artifacts-dir DIR       use local release artifacts and SHA256SUMS instead of downloading
   --namespace NAME          management namespace (default flame-system); expected worker namespace with --join
   --cluster NAME            Flame base name (default flame; first resource flame-1); expected resource with --join
   --hostname HOST           gateway host (default active kubeconfig server host)
   --values FILE             optional additional flame-cluster chart values
   --flame-version TAG       override the first Flame runtime version (chart default latest)
-  --image-tag TAG           operator/console/UI image tag (default release version)
+  --image-tag TAG           override the release's operator/console/UI image digests
   --endpoint HOST:PORT      worker FLM override (default kubeconfig IPv4:nodePort)
   --console-endpoint URL    direct console FLM endpoint (default the session-manager Service)
   --kubernetes-endpoint URL enrollment API override (default active kubeconfig server)
@@ -128,16 +128,14 @@ if [ -n "$inline_join_token" ]; then
 fi
 unset inline_join_token
 
-fetch_checksums() {
-    # Resolve latest once so all downloads and the management images use the same build.
-    if [ -z "$artifacts" ] && [ "$version" = latest ]; then
-        release_url="$(curl --fail --silent --show-error --location --head --retry 3 --connect-timeout 15 --max-time 60 \
-            --output /dev/null --write-out '%{url_effective}' https://github.com/xflops/flame-cluster/releases/latest)" || fail 'could not resolve the latest release'
-        version="${release_url##*/}"
-        [ "$release_url" = "https://github.com/xflops/flame-cluster/releases/tag/$version" ] && \
-            [ "${#version}" -eq 44 ] && printf '%s\n' "$version" | LC_ALL=C grep -Eq '^sha-[0-9a-f]{40}$' || fail 'latest release is not an immutable sha-* tag'
-    fi
-    fetch SHA256SUMS
+image_digest() {
+    # The manifest binds the tested management images to the chart archive.
+    digest="$(awk -v name="$1" '$1 == "#" && $2 == "image" && $3 == name {
+        if (NF != 4 || ++seen > 1) exit 1
+        print $4
+    }' "$work/SHA256SUMS")" || fail "invalid image entry for $1 in SHA256SUMS"
+    printf '%s\n' "$digest" | LC_ALL=C grep -Eq '^sha256:[0-9a-f]{64}$' || fail "missing or invalid image digest for $1 in SHA256SUMS"
+    printf '%s\n' "$digest"
 }
 fetch() {
     download_asset="$1"
@@ -229,7 +227,15 @@ PY
     for crd in certificates.cert-manager.io clusterissuers.cert-manager.io gateways.gateway.networking.k8s.io backendtlspolicies.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io referencegrants.gateway.networking.k8s.io envoyproxies.gateway.envoyproxy.io clienttrafficpolicies.gateway.envoyproxy.io; do
         kube get crd "$crd" >/dev/null 2>&1 || fail "SRE prerequisite is missing: $crd"
     done
-    fetch_checksums
+    fetch SHA256SUMS
+    operator_digest=
+    cluster_digest=
+    ui_digest=
+    if [ "$version" = latest ] && [ -z "$image_tag" ] && { [ -z "$artifacts" ] || grep -q '^# image ' "$work/SHA256SUMS"; }; then
+        operator_digest="$(image_digest flame-operator)"
+        cluster_digest="$(image_digest flame-cluster)"
+        ui_digest="$(image_digest flame-ui)"
+    fi
     image_tag="${image_tag:-$version}"
     fetch flame-cluster-charts.tar.gz
     verify flame-cluster-charts.tar.gz
@@ -259,10 +265,10 @@ def read_objects(path):
     return objects
 PY_OBJECTS
     # Render every component before the first persistent Kubernetes change.
-    helm_command template flame-operator "$work/charts/flame-operator" --namespace "$namespace" --set-string "image.tag=$image_tag" > "$work/operator.yaml"
+    helm_command template flame-operator "$work/charts/flame-operator" --namespace "$namespace" --set-string "image.tag=$image_tag,image.digest=$operator_digest" > "$work/operator.yaml"
     set -- template flame-cluster "$work/charts/flame-cluster" --namespace "$namespace"
     [ -z "$values" ] || set -- "$@" --values "$values"
-    set -- "$@" --set-string "flames[0].gateway.hostname=$hostname" --set-string "flames[0].endpointHost=$endpoint_host" --set-string "cluster.image.tag=$image_tag" --set-json "cluster.security.allowedHosts=$api_allowed_hosts"
+    set -- "$@" --set-string "flames[0].gateway.hostname=$hostname" --set-string "flames[0].endpointHost=$endpoint_host" --set-string "cluster.image.tag=$image_tag,cluster.image.digest=$cluster_digest" --set-json "cluster.security.allowedHosts=$api_allowed_hosts"
     [ "$cluster_set" -eq 0 ] || set -- "$@" --set-string "flames[0].name=$cluster"
     [ "$flame_version_set" -eq 0 ] || set -- "$@" --set-string "flames[0].version=$flame_version"
     [ -z "$console_endpoint" ] || set -- "$@" --set-string "cluster.flame.endpoint=$console_endpoint"
@@ -304,7 +310,7 @@ PY_SERVICE
         kube wait "clusterissuer/$issuer" --for=condition=Ready --timeout=120s >/dev/null || fail 'SRE ClusterIssuer is not ready'
         kube -n "$namespace" get configmap "$issuer" -o json > "$work/ca-$issuer.json" || fail "SRE public trust ConfigMap is missing: $namespace/$issuer"
     done < "$work/issuers"
-    helm_command template flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" > "$work/ui.yaml"
+    helm_command template flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag,image.digest=$ui_digest" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" > "$work/ui.yaml"
     # Inspect stored identities before any mutation: new chart defaults must never
     # silently move an existing Flame away from its storage and worker identities.
     helm_command list --namespace "$namespace" --deployed --failed --pending --uninstalling --uninstalled --superseded --filter '^flame-cluster$' -o json > "$work/releases.json" || fail 'cannot inspect existing Flame Helm release'
@@ -405,11 +411,11 @@ PY_NAMESPACES
     # Pre-create the exact Helm-owned namespace metadata and copy public trust only.
     kube apply -f "$work/namespaces.json" >/dev/null
     kube apply -f "$work/public-trust.json" >/dev/null
-    helm_command upgrade --install flame-operator "$work/charts/flame-operator" --namespace "$namespace" --create-namespace --skip-crds --set-string "image.tag=$image_tag" --wait --atomic --timeout 5m
+    helm_command upgrade --install flame-operator "$work/charts/flame-operator" --namespace "$namespace" --create-namespace --skip-crds --set-string "image.tag=$image_tag,image.digest=$operator_digest" --wait --atomic --timeout 5m
     # Reuse the exact preflight-rendered cluster flags.
     set -- upgrade --install flame-cluster "$work/charts/flame-cluster" --namespace "$namespace"
     [ -z "$values" ] || set -- "$@" --values "$values"
-    set -- "$@" --set-string "flames[0].gateway.hostname=$hostname" --set-string "flames[0].endpointHost=$endpoint_host" --set-string "cluster.image.tag=$image_tag" --set-json "cluster.security.allowedHosts=$api_allowed_hosts"
+    set -- "$@" --set-string "flames[0].gateway.hostname=$hostname" --set-string "flames[0].endpointHost=$endpoint_host" --set-string "cluster.image.tag=$image_tag,cluster.image.digest=$cluster_digest" --set-json "cluster.security.allowedHosts=$api_allowed_hosts"
     [ "$cluster_set" -eq 0 ] || set -- "$@" --set-string "flames[0].name=$cluster"
     [ "$flame_version_set" -eq 0 ] || set -- "$@" --set-string "flames[0].version=$flame_version"
     [ -z "$console_endpoint" ] || set -- "$@" --set-string "cluster.flame.endpoint=$console_endpoint"
@@ -420,7 +426,7 @@ PY_NAMESPACES
         kube -n "$flame_namespace" wait "flamecluster/$flame_name" --for=condition=Ready --timeout=15m
         printf 'Flame %s/%s is ready.\n' "$flame_namespace" "$flame_name"
     done < "$work/flames.tsv"
-    helm_command upgrade --install flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" --wait --atomic --timeout 5m
+    helm_command upgrade --install flame-ui "$work/charts/flame-ui" --namespace "$namespace" --set-string "image.tag=$image_tag,image.digest=$ui_digest" --set-string "consoleUpstream=$console_upstream" --set-string "service.externalIPs[0]=$ui_address" --wait --atomic --timeout 5m
     printf 'Flame management service installed in %s.\n' "$namespace"
     printf 'Console: http://%s/\n' "$ui_address"
     exit 0
@@ -672,7 +678,7 @@ namespace="$(cat "$work/namespace")"
 worker="$(cat "$work/worker")"
 case "$(uname -m)" in x86_64|amd64) architecture=amd64 ;; aarch64|arm64) architecture=arm64 ;; *) fail 'unsupported worker CPU architecture' ;; esac
 asset="flmlet-linux-$architecture.tar.gz"
-fetch_checksums
+fetch SHA256SUMS
 fetch "$asset"
 verify "$asset"
 extract "$asset"

@@ -225,9 +225,22 @@ async fn reconcile_inner(
         .list(&ListParams::default())
         .await?;
     revoke_workers(cluster, ctx, &host_workers.items, false).await?;
-    bootstrap::ensure(ctx.client.clone(), cluster, &ctx.service).await?;
     let spec = cluster.spec.clone();
     resources::validate_flame(&name, &spec)?;
+    let frontend = resources::frontend_port(&spec)?;
+    if [
+        frontend,
+        frontend + 1,
+        spec.gateway.session_port,
+        spec.gateway.cache_port,
+    ]
+    .contains(&ctx.service.port)
+    {
+        return Err(Error::Invalid(
+            "Flame NodePorts overlap the worker enrollment NodePort".into(),
+        ));
+    }
+    bootstrap::ensure(ctx.client.clone(), cluster, &ctx.service).await?;
     for peer in Api::<FlameCluster>::all(ctx.client.clone())
         .list(&ListParams::default())
         .await?
@@ -431,9 +444,11 @@ fn error_policy(object: Arc<FlameCluster>, error: &Error, _: Arc<Context>) -> Ac
 async fn main() -> Result<(), Error> {
     flame_operator::init_tracing();
     let client = Client::try_default().await?;
+    let (tls, pin) = flame_operator::join::identity()?;
+    let service = bootstrap::Service::from_env(pin)?;
     let context = Arc::new(Context {
         client: client.clone(),
-        service: bootstrap::Service::from_env()?,
+        service: service.clone(),
     });
     let controller = Controller::new(
         Api::<FlameCluster>::all(client.clone()),
@@ -478,7 +493,7 @@ async fn main() -> Result<(), Error> {
                 tracing::error!(%error,"controller error");
             }
         });
-    tokio::select! { _=controller=>Ok(()), result=flame_operator::join::serve(client)=>result }
+    tokio::select! { _=controller=>Ok(()), result=flame_operator::join::serve(client,service,tls)=>result }
 }
 
 #[cfg(test)]
@@ -585,7 +600,9 @@ mod status_tests {
                 client,
                 service: bootstrap::Service {
                     namespace: "operator".into(),
-                    name: "flame-operator".into(),
+                    host: None,
+                    port: 30444,
+                    cert_hash: "a".repeat(64),
                 },
             };
             assert!(
@@ -663,7 +680,9 @@ mod status_tests {
                 client,
                 service: bootstrap::Service {
                     namespace: "operator".into(),
-                    name: "flame-operator".into(),
+                    host: None,
+                    port: 30444,
+                    cert_hash: "a".repeat(64),
                 },
             };
             write_status(&cluster, &ctx, &desired).await.unwrap();
@@ -701,7 +720,9 @@ mod status_tests {
             client,
             service: bootstrap::Service {
                 namespace: "operator".into(),
-                name: "flame-operator".into(),
+                host: None,
+                port: 30444,
+                cert_hash: "a".repeat(64),
             },
         };
         let desired = cluster::status(
@@ -758,7 +779,9 @@ mod security_tests {
                         } else if path.ends_with("/flameclusters") {
                             json!({"apiVersion":"flame.xflops.io/v1alpha1","kind":"FlameClusterList","metadata":{},"items":if failure=="port-conflict" {vec![json!({"apiVersion":"flame.xflops.io/v1alpha1","kind":"FlameCluster","metadata":{"name":"peer","namespace":"other","uid":"peer-uid"},"spec":{"gateway":{"hostname":"peer.test"}}})]}else{vec![]}})
                         } else if path.ends_with("/secrets/flame-join") {
-                            assert_eq!(failure, "bootstrap");
+                            if failure != "bootstrap" {
+                                return Ok(Response::builder().status(404).body(Body::from(serde_json::to_vec(&json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404,"message":"not found"})).unwrap())).unwrap());
+                            }
                             return Ok::<_,std::convert::Infallible>(Response::builder().status(500).body(Body::from(serde_json::to_vec(&json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"InternalError","code":500,"message":"bootstrap unavailable"})).unwrap())).unwrap());
                         } else {
                             let (name, uid) = if path.contains("flmlet-disabled-") {
@@ -808,7 +831,9 @@ mod security_tests {
                 client,
                 service: bootstrap::Service {
                     namespace: "operator".into(),
-                    name: "flame-operator".into(),
+                    host: None,
+                    port: 30444,
+                    cert_hash: "a".repeat(64),
                 },
             };
             let failed = if failure == "cluster-delete" {

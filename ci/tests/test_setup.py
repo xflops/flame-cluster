@@ -2,6 +2,7 @@
 """Installer preflight tests use fake tools; no host service or cluster is changed."""
 import base64
 import hashlib
+import hmac
 import io
 import json
 import http.server
@@ -108,8 +109,17 @@ esac
         write(self.prefix / 'bin/flame-executor-manager', '#!/bin/sh\nexit 0\n')
         self.systemd = self.root / 'systemd'
         self.token = self.root / 'join.token'
+        self.proof_requests = []
+        self.proof_status = 200
+        self.proof_scope = {'namespace': 'flame-system', 'cluster': 'flame'}
+        self.proof_overrides = {}
+        self.proof_type = 'application/json; charset=utf-8'
+        self.proof_prefix = b''
+        self.proof_suffix = b''
+        self.rotate_after_proof = False
         self.enroll_status = 200
         self.pending_once = False
+        self.rotate_certificate = False
         self.disconnect = False
         self.enroll_requests = []
         self.rejections = []
@@ -121,19 +131,44 @@ esac
                 pass
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/join/proof':
+                    fixture.proof_requests.append(payload)
+                    if payload != {'id': fixture.token_id} or 'Authorization' in self.headers:
+                        self.send_response(403); self.end_headers(); return
+                    scope = fixture.proof_scope
+                    endpoint = f'{fixture.proof_endpoint}/{scope["namespace"]}/{scope["cluster"]}'
+                    message = f'flame-join-v1\n{endpoint}\n{fixture.cert_hash}'.encode('ascii')
+                    proof = hmac.new(fixture.credential.encode('ascii'), message, hashlib.sha256).hexdigest()
+                    self.send_response(fixture.proof_status)
+                    self.send_header('Content-Type', fixture.proof_type)
+                    if fixture.proof_status == 307:
+                        self.send_header('Location', fixture.api + '/redirected')
+                    if fixture.rotate_after_proof:
+                        tls.load_cert_chain(fixture.root / 'replacement.crt', fixture.private_key)
+                    self.end_headers()
+                    response = json.dumps(scope | {'proof': proof} | fixture.proof_overrides).encode()
+                    self.wfile.write(response[:1] + fixture.proof_prefix + response[1:] + fixture.proof_suffix)
+                    return
                 fixture.enroll_requests.append(payload)
-                if self.path != '/api/v1/namespaces/operator-system/services/http:flame-operator:8081/proxy/join' or self.headers.get('Authorization') != f'Bearer {fixture.credential}' or payload.get('token') != fixture.token.read_text():
-                    fixture.rejections.append((self.path, self.headers.get('Authorization') == f'Bearer {fixture.credential}', payload.get('token') == fixture.token.read_text()))
+                if (self.path != '/join' or 'Authorization' in self.headers or payload.get('token') != fixture.token.read_text().strip()
+                        or any(payload.get(key) != value for key, value in fixture.proof_scope.items())):
+                    fixture.rejections.append(self.path)
                     self.send_response(403); self.end_headers(); return
                 if fixture.enroll_status != 200:
-                    self.send_response(fixture.enroll_status); self.end_headers(); return
+                    self.send_response(fixture.enroll_status)
+                    if fixture.enroll_status == 307:
+                        self.send_header('Location', fixture.api + '/redirected')
+                    self.end_headers()
+                    return
                 fixture.created_workers.add(payload['worker'])
                 if fixture.disconnect:
                     self.connection.shutdown(socket.SHUT_RDWR); self.connection.close(); return
                 if fixture.pending_once:
                     fixture.pending_once = False
+                    if fixture.rotate_certificate:
+                        tls.load_cert_chain(fixture.root / 'replacement.crt', fixture.private_key)
                     self.send_response(202); self.end_headers(); return
-                response = {'namespace': payload['namespace'], 'worker': payload['worker'], 'kubeconfig': json.dumps(fixture.kubeconfig(fixture.durable_credential))}
+                response = {'namespace': payload['namespace'], 'worker': payload['worker'], 'kubeconfig': json.dumps(fixture.durable_config)}
                 encoded = json.dumps(response).encode()
                 self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(encoded))); self.end_headers(); self.wfile.write(encoded)
         self.server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
@@ -145,7 +180,13 @@ esac
         thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.join_token()
+        self.credential = base64.urlsafe_b64encode(bytes.fromhex('fb' * 16)).rstrip(b'=').decode('ascii')
+        self.token_id = hashlib.sha256(self.credential.encode('ascii')).hexdigest()[:32]
+        self.token.write_text(self.credential)
+        self.durable_config = self.kubeconfig(self.durable_credential)
+        self.endpoint = f'127.0.0.1:{self.server.server_port}'
+        self.proof_endpoint = self.endpoint
+        self.cert_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(self.certificate.read_text())).hexdigest()
 
     def checksums(self):
         (self.artifacts / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n' for path in sorted(self.artifacts.glob('*.tar.gz'))))
@@ -155,14 +196,6 @@ esac
                 'clusters': [{'name': 'flame', 'cluster': {'server': self.api, 'certificate-authority-data': base64.b64encode(self.certificate.read_bytes()).decode()}}],
                 'users': [{'name': 'worker', 'user': {'token': credential}}],
                 'contexts': [{'name': 'worker', 'context': {'cluster': 'flame', 'user': 'worker', 'namespace': 'flame-system'}}]}
-
-    def join_token(self, mutate=None):
-        self.credential = 'bootstrap-secret-never-print'
-        config = self.kubeconfig(self.credential)
-        if mutate:
-            mutate(config)
-        envelope = {'namespace': 'flame-system', 'cluster': 'flame', 'serviceNamespace': 'operator-system', 'service': 'flame-operator', 'kubeconfig': json.dumps(config)}
-        self.token.write_bytes(base64.b64encode(json.dumps(envelope).encode()))
 
     def rendered_flames(self, flames, list_output=False):
         items = []
@@ -199,7 +232,7 @@ esac
         self.assertFalse(self.systemd.exists())
 
     def worker_args(self):
-        return ('--join', '--token-file', str(self.token), '--worker', 'worker-01', '--address', '192.168.3.8', '--shims', 'host', '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
+        return ('--join', self.endpoint, '--token-file', str(self.token), '--worker', 'worker-01', '--address', '192.168.3.8', '--shims', 'host', '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
 
     def assert_ui_exposure(self, result, address, kube_host):
         operations = self.operations().splitlines()
@@ -636,13 +669,131 @@ exit 1
         self.no_install()
 
     def test_invalid_join_token_never_installs(self):
-        self.token.write_text('not-base64')
+        for token in ['short', 'a' * 23, 'a' * 21 + '/', 'a' * 21 + '=', self.credential + '\n\n']:
+            self.token.write_text(token)
+            self.assertNotEqual(self.run_setup(*self.worker_args()).returncode, 0)
+        self.assertFalse(self.proof_requests)
+        self.assertFalse(self.enroll_requests)
+        self.no_install()
+
+    def test_invalid_join_endpoints_fail_before_enrollment(self):
+        for endpoint in ['https://' + self.endpoint, 'host:65536', 'host:0', 'host', self.endpoint + '/ns/cluster',
+                         self.endpoint + '/', 'user@' + self.endpoint, self.endpoint + '?q=bad', self.endpoint + '#fragment',
+                         '[::xyz]:30444', '::1:30444', '127.1:30444', '127.000.0.1:30444', '999.0.0.1:30444']:
+            with self.subTest(endpoint=endpoint):
+                self.endpoint = endpoint
+                result = self.run_setup(*self.worker_args())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('transport failed', result.stderr)
+        self.assertFalse(self.proof_requests)
+        self.assertFalse(self.enroll_requests)
+        self.assertFalse((self.prefix / 'conf').exists())
+        self.no_install()
+
+    def test_ipv6_and_hostname_join_endpoints_pass_preflight(self):
+        with (self.artifacts / 'flmlet-linux-amd64.tar.gz').open('ab') as output:
+            output.write(b'tampered')
+        for host in ['[fd00::1]', 'flm-mgr', 'flm-mgr.example.test']:
+            self.endpoint = f'{host}:30444'
+            result = self.run_setup(*self.worker_args())
+            self.assertIn('checksum mismatch', result.stderr)
+        self.no_install()
+
+    def test_unknown_token_sends_only_token_id(self):
+        self.token.write_text('A' * 22)
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('HTTP 403', result.stderr)
+        self.assertEqual(self.proof_requests, [{'id': hashlib.sha256(b'A' * 22).hexdigest()[:32]}])
+        self.assertFalse(self.enroll_requests)
+        self.assertFalse((self.prefix / 'conf').exists())
+        self.no_install()
+
+    def test_proof_must_match_endpoint_scope_and_certificate_exactly(self):
+        for key, value in [('proof_endpoint', self.endpoint + '-other'), ('cert_hash', '0' * 64),
+                           ('proof_overrides', {'cluster': 'other'}), ('proof_overrides', {'namespace': 'other'}),
+                           ('proof_overrides', {'proof': '0' * 64}), ('proof_overrides', {'proof': None}),
+                           ('proof_overrides', {'extra': True}), ('proof_type', 'text/plain'),
+                           ('proof_prefix', b'"namespace":"other",'),
+                           ('proof_suffix', b'!'), ('proof_suffix', b' ' * 4096), ('proof_status', 202)]:
+            with self.subTest(key=key):
+                original = getattr(self, key)
+                setattr(self, key, value)
+                result = self.run_setup(*self.worker_args())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('worker enrollment proof mismatch', result.stderr)
+                self.assertFalse(self.enroll_requests)
+                self.assertFalse((self.prefix / 'conf').exists())
+                self.no_install()
+                setattr(self, key, original)
+
+    def test_even_authenticated_scope_must_contain_valid_names(self):
+        for field, value in [('namespace', '../other'), ('namespace', 'a' * 64),
+                             ('cluster', 'other.name'), ('cluster', 'a' * 33)]:
+            with self.subTest(field=field, value=value):
+                self.proof_scope = {'namespace': 'flame-system', 'cluster': 'flame', field: value}
+                result = self.run_setup(*self.worker_args())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('worker enrollment proof mismatch', result.stderr)
+        self.assertFalse(self.enroll_requests)
+        self.assertFalse((self.prefix / 'conf').exists())
+        self.no_install()
+
+    def test_discovered_scope_selects_worker_destination(self):
+        self.proof_scope = {'namespace': 'flame-ns-2', 'cluster': 'flame-2'}
+        self.durable_config['contexts'][0]['context']['namespace'] = 'flame-ns-2'
+        result = self.run_setup(*self.worker_args())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.proof_requests, [{'id': self.token_id}])
+        self.assertEqual(self.enroll_requests[0]['namespace'], 'flame-ns-2')
+        self.assertEqual(self.enroll_requests[0]['cluster'], 'flame-2')
+        self.assertIn('--namespace "flame-ns-2"', (self.systemd / 'flmlet.service').read_text())
+        result = self.run_setup(*self.worker_args(), '--namespace', 'flame-ns-2', '--cluster', 'flame-2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_proof_never_follows_redirects(self):
+        self.proof_status = 307
+        result = self.run_setup(*self.worker_args())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('HTTP 307', result.stderr)
+        self.assertFalse(self.enroll_requests)
+        self.assertFalse((self.prefix / 'conf').exists())
+        self.no_install()
+
+    def replacement_certificate(self):
+        subprocess.run(['openssl', 'req', '-x509', '-new', '-key', str(self.private_key), '-out',
+                        str(self.root / 'replacement.crt'), '-subj', '/CN=other'], check=True, capture_output=True)
+
+    def test_certificate_swap_between_proof_and_join_sends_no_credentials(self):
+        self.replacement_certificate()
+        self.rotate_after_proof = True
+        result = self.run_setup(*self.worker_args())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fingerprint mismatch', result.stderr)
+        self.assertFalse(self.enroll_requests)
+        self.assertFalse((self.prefix / 'conf').exists())
+        self.no_install()
+
+    def test_pin_checked_again_after_pending_response(self):
+        self.replacement_certificate()
+        self.pending_once = self.rotate_certificate = True
+        result = self.run_setup(*self.worker_args())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fingerprint mismatch', result.stderr)
+        self.assertEqual(len(self.enroll_requests), 1)
+        self.assertEqual((self.prefix / 'conf/flmlet/enrollment-key').read_text(), self.enroll_requests[0]['enrollmentKey'])
+        self.no_install()
+
+    def test_join_never_follows_redirects(self):
+        self.enroll_status = 307
+        result = self.run_setup(*self.worker_args())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('HTTP 307', result.stderr)
+        self.assertEqual(len(self.enroll_requests), 1)
         self.no_install()
 
     def test_inline_operator_join_token_installs_without_logging_credentials(self):
-        result = self.run_setup('--join', self.token.read_text(), '--worker', 'worker-01', '--address', '192.168.3.8', '--shims', 'host', '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd), trace=True)
+        result = self.run_setup('--join', self.endpoint, '--token', self.token.read_text(), '--worker', 'worker-01', '--address', '192.168.3.8', '--shims', 'host', '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd), trace=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         config = self.prefix / 'conf/flmlet/kubeconfig'
         self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
@@ -652,19 +803,19 @@ exit 1
 
     def test_invalid_inline_join_token_is_never_printed_or_installed(self):
         invalid = 'secret-invalid-join-token'
-        result = self.run_setup('--join', invalid, '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
+        result = self.run_setup('--join', self.endpoint, '--token', invalid, '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(invalid, result.stdout + result.stderr)
         self.no_install()
 
     def test_inline_and_file_join_forms_are_mutually_exclusive(self):
-        result = self.run_setup('--join', self.token.read_text(), '--token-file', str(self.token), '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
+        result = self.run_setup('--join', self.endpoint, '--token', self.token.read_text(), '--token-file', str(self.token), '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not both', result.stderr)
         self.no_install()
 
     def test_missing_join_token_fails_without_host_changes(self):
-        result = self.run_setup('--join', '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
+        result = self.run_setup('--join', self.endpoint, '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('requires a token', result.stderr)
         self.no_install()
@@ -672,16 +823,32 @@ exit 1
     def test_join_cluster_mismatch_never_installs(self):
         result = self.run_setup(*self.worker_args(), '--cluster', 'different-cluster')
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('join cluster does not match --cluster', result.stderr)
+        self.assertFalse(self.enroll_requests)
         self.no_install()
 
-    def test_join_tokens_cannot_supply_exec_credentials(self):
-        self.join_token(lambda config: config['users'][0]['user'].update(exec={'command': '/bin/false'}))
+    def test_join_namespace_mismatch_never_installs(self):
+        result = self.run_setup(*self.worker_args(), '--namespace', 'other')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('join namespace does not match --namespace', result.stderr)
+        self.assertFalse(self.enroll_requests)
+        self.no_install()
+
+    def test_returned_worker_credentials_require_matching_namespace(self):
+        self.durable_config['contexts'][0]['context']['namespace'] = 'foreign'
+        result = self.run_setup(*self.worker_args())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.prefix / 'conf/flmlet/kubeconfig').exists())
+        self.no_install()
+
+    def test_returned_worker_credentials_cannot_supply_exec_credentials(self):
+        self.durable_config['users'][0]['user']['exec'] = {'command': '/bin/false'}
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
         self.no_install()
 
-    def test_join_tokens_cannot_disable_tls_verification(self):
-        self.join_token(lambda config: config['clusters'][0]['cluster'].update({'insecure-skip-tls-verify': True}))
+    def test_returned_worker_credentials_cannot_disable_tls_verification(self):
+        self.durable_config['clusters'][0]['cluster']['insecure-skip-tls-verify'] = True
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
         self.no_install()
@@ -692,6 +859,7 @@ exit 1
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('checksum mismatch', result.stderr)
+        self.assertFalse(self.proof_requests)
         self.no_install()
 
     def test_worker_preflight_failure_retains_only_enrollment_state(self):
@@ -744,6 +912,7 @@ exit 1
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('--adopt-existing', result.stderr)
+        self.assertFalse(self.enroll_requests)
         self.assertEqual((self.systemd / 'flmlet.service').read_text(), service)
         self.assertFalse((self.prefix / 'bin/flmlet').exists())
         self.assertNotIn('systemctl ', self.operations())
@@ -762,11 +931,13 @@ exit 1
         self.assertEqual(self.operations(), '')
         self.no_install()
 
-    def test_expired_bootstrap_token_creates_no_worker_or_local_state(self):
-        self.enroll_status = 403
+    def test_retired_bootstrap_token_creates_no_worker_or_local_state(self):
+        self.proof_status = 403
         result = self.run_setup(*self.worker_args())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('HTTP 403', result.stderr)
+        self.assertEqual(self.proof_requests, [{'id': self.token_id}])
+        self.assertFalse(self.enroll_requests)
         self.assertEqual(self.created_workers, set())
         self.assertFalse((self.prefix / 'conf').exists())
         self.no_install()
@@ -787,6 +958,7 @@ exit 1
         self.pending_once = True
         result = self.run_setup(*self.worker_args(), '--max-executors', '12', '--manage-object-cache')
         self.assertEqual(result.returncode, 0, result.stderr + repr(self.rejections))
+        self.assertEqual(self.proof_requests, [{'id': self.token_id}])
         self.assertEqual(len(self.enroll_requests), 2)
         key = self.prefix / 'conf/flmlet/enrollment-key'
         self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
@@ -831,7 +1003,7 @@ class RoutedSocket(original):
 socket.socket = RoutedSocket
 socket.gethostname = lambda: 'auto-worker'
 ''')
-        result = self.run_setup('--join', self.token.read_text(), '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd), PYTHONPATH=str(site))
+        result = self.run_setup('--join', self.endpoint, '--token', self.token.read_text(), '--prefix', str(self.prefix), '--systemd-dir', str(self.systemd), PYTHONPATH=str(site))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.enroll_requests[0]['worker'], 'auto-worker')
         self.assertEqual(self.enroll_requests[0]['address'], '192.168.3.42')

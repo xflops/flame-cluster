@@ -1,6 +1,6 @@
 #!/bin/sh
 # curl -fsSL https://xflops.io/cluster/setup.sh | sh
-# curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join "$JOIN_TOKEN"
+# curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join "$JOIN_ENDPOINT" --token "$JOIN_TOKEN"
 set +x
 set -eu
 umask 077
@@ -10,8 +10,8 @@ need() { command -v "$1" >/dev/null 2>&1 || fail "required command is missing: $
 usage() {
     cat <<'USAGE'
 usage: setup.sh [options]
-       setup.sh --join TOKEN [options]
-       setup.sh --join --token-file FILE [options]
+       setup.sh --join HOST:PORT --token TOKEN [options]
+       setup.sh --join HOST:PORT --token-file FILE [options]
 
   --version TAG             cluster release (default latest)
   --artifacts-dir DIR       use local release artifacts and SHA256SUMS instead of downloading
@@ -25,7 +25,8 @@ usage: setup.sh [options]
   --console-endpoint URL    direct console FLM endpoint (default the session-manager Service)
   --kubernetes-endpoint URL enrollment API override (default active kubeconfig server)
   --kubeconfig FILE         Kubernetes credentials for Helm installation
-  --join TOKEN              install flmlet using an operator-issued join token
+  --join HOST:PORT          install flmlet for the cluster identified by the join token
+  --token TOKEN             operator-issued short join token
   --token-file FILE         read the join token from a file instead; never printed
   --worker NAME             worker name (default detected hostname)
   --address IPV4            worker LAN address (default detected private interface)
@@ -61,6 +62,7 @@ endpoint=
 console_endpoint=
 kubernetes_endpoint=
 kubeconfig=
+join_endpoint=
 token_file=
 inline_join_token=
 worker=
@@ -73,19 +75,10 @@ systemd_dir=/etc/systemd/system
 adopt=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --join)
-            mode=worker; shift
-            if [ "$#" -gt 0 ]; then
-                case "$1" in
-                    -*) ;;
-                    *) [ -z "$inline_join_token" ] || fail 'provide only one join token'
-                       inline_join_token="$1"; shift ;;
-                esac
-            fi ;;
         --adopt-existing) adopt=1; shift ;;
         --manage-object-cache) manage_cache=1; shift ;;
         -h|--help) usage; exit 0 ;;
-        --version|--image-tag|--artifacts-dir|--namespace|--cluster|--hostname|--values|--flame-version|--endpoint|--console-endpoint|--kubernetes-endpoint|--kubeconfig|--token-file|--worker|--address|--max-executors|--shims|--prefix|--systemd-dir)
+        --version|--image-tag|--artifacts-dir|--namespace|--cluster|--hostname|--values|--flame-version|--endpoint|--console-endpoint|--kubernetes-endpoint|--kubeconfig|--join|--token|--token-file|--worker|--address|--max-executors|--shims|--prefix|--systemd-dir)
             [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value"
             option="$1"; value="$2"; shift 2
             case "$option" in
@@ -95,7 +88,12 @@ while [ "$#" -gt 0 ]; do
                 --values) values="$value" ;; --flame-version) flame_version="$value"; flame_version_set=1 ;;
                 --endpoint) endpoint="$value" ;; --console-endpoint) console_endpoint="$value" ;;
                 --kubernetes-endpoint) kubernetes_endpoint="$value" ;; --kubeconfig) kubeconfig="$value" ;;
-                --token-file) token_file="$value" ;; --worker) worker="$value" ;;
+                --join) [ -z "$join_endpoint" ] || fail 'provide only one --join endpoint'
+                        mode=worker; join_endpoint="$value" ;;
+                --token|--token-file)
+                    [ -z "$inline_join_token$token_file" ] || fail 'provide one --token or --token-file, not both'
+                    if [ "$option" = --token ]; then inline_join_token="$value"; else token_file="$value"; fi ;;
+                --worker) worker="$value" ;;
                 --address) address="$value" ;; --max-executors) max_executors="$value" ;;
                 --shims) shims="$value" ;;
                 --prefix) prefix="$value" ;; --systemd-dir) systemd_dir="$value" ;;
@@ -103,7 +101,12 @@ while [ "$#" -gt 0 ]; do
         *) fail 'unknown installer option (use --help)' ;;
     esac
 done
-[ -z "$inline_join_token" ] || [ -z "$token_file" ] || fail 'use either --join TOKEN or --join --token-file FILE, not both'
+unset value
+if [ "$mode" = worker ]; then
+    [ -n "$inline_join_token$token_file" ] || fail '--join requires a token via --token or --token-file'
+else
+    [ -z "$inline_join_token$token_file$worker" ] || fail '--token, --token-file and --worker require --join'
+fi
 valid_tag() { printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'; }
 valid_name() { [ "${#1}" -le 63 ] && printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'; }
 valid_tag "$version" || fail 'invalid release tag'
@@ -174,7 +177,6 @@ kube() { if [ -n "$kubeconfig" ]; then kubectl --kubeconfig "$kubeconfig" "$@"; 
 helm_command() { if [ -n "$kubeconfig" ]; then helm --kubeconfig "$kubeconfig" "$@"; else helm "$@"; fi; }
 
 if [ "$mode" = cluster ]; then
-    [ -z "$token_file" ] && [ -z "$worker" ] || fail '--token-file and --worker require --join'
     for tool in helm kubectl python3; do need "$tool"; done
     kube_server="$(kube config view --minify -o 'jsonpath={.clusters[0].cluster.server}')" || fail 'cannot read the active kubeconfig server'
     python3 - "$kube_server" "$work/kube-host" "$work/worker-host" "$endpoint" "$work/ui-address" <<'PY'
@@ -437,17 +439,19 @@ need python3
 need systemctl
 [ "$(uname -s)" = Linux ] || fail 'worker installation requires Linux'
 [ "$(id -u)" = 0 ] || fail 'worker installation requires root'
-[ -n "$token_file" ] && [ -r "$token_file" ] || fail '--join requires a token or readable --token-file'
-[ -z "$kubeconfig" ] || fail 'worker enrollment uses --token-file, not --kubeconfig'
+[ -r "$token_file" ] || fail '--token-file must be readable'
+[ -z "$kubeconfig" ] || fail '--kubeconfig is only valid for cluster installation'
 if printf '%s' "$prefix$systemd_dir" | LC_ALL=C grep -q '[[:cntrl:]]'; then fail 'prefix and systemd directory cannot contain control characters'; fi
 case "$prefix:$systemd_dir" in *'"'*|*'\'*|*'$'*|*'%'*) fail 'prefix and systemd directory contain unsupported characters' ;; esac
 case "$prefix" in /*) ;; *) fail '--prefix must be absolute' ;; esac
 case "$systemd_dir" in /*) ;; *) fail '--systemd-dir must be absolute' ;; esac
-# Decode bootstrap credentials into temporary files only. No bootstrap JWT is retained.
+# Keep the short token in private temporary files until enrollment finishes.
 cat > "$work/enrollment.py" <<'PY_ENROLL'
 import base64
 import binascii
 import fcntl
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -462,9 +466,7 @@ import struct
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 
 def require(value, message):
@@ -508,7 +510,7 @@ def detect_address(server):
     return candidates.pop()
 
 
-def config(value, namespaces):
+def config(value, namespace):
     require(isinstance(value, str), 'invalid embedded kubeconfig')
     result = json.loads(value)
     require(isinstance(result, dict) and result.get('apiVersion') == 'v1' and result.get('kind') == 'Config', 'invalid embedded kubeconfig')
@@ -523,10 +525,11 @@ def config(value, namespaces):
     require(url.scheme == 'https' and url.hostname and not url.username and not url.password and not url.query and not url.fragment and url.path in ('', '/'), 'API server must be an HTTPS authority')
     require(url.port is None or 1 <= url.port <= 65535, 'invalid API server port')
     trust = base64.b64decode(details['certificate-authority-data'], validate=True).decode('ascii')
-    tls = ssl.create_default_context(cadata=trust)
-    require(selected.get('namespace') in namespaces and selected.get('cluster') == cluster['name'] and selected.get('user') == user['name'] and result.get('current-context') == context['name'], 'kubeconfig context does not match its scope')
+    require(trust, 'Kubernetes CA must be populated')
+    ssl.create_default_context(cadata=trust)
+    require(selected.get('namespace') == namespace and selected.get('cluster') == cluster['name'] and selected.get('user') == user['name'] and result.get('current-context') == context['name'], 'kubeconfig context does not match its scope')
     require(set(result) <= {'apiVersion', 'kind', 'clusters', 'contexts', 'users', 'current-context', 'preferences'}, 'unsupported kubeconfig settings')
-    return result, details['server'].rstrip('/'), identity['token'], tls
+    return result
 
 
 def private_write(path, value):
@@ -535,50 +538,114 @@ def private_write(path, value):
         output.write(value)
 
 
-def decode(arguments):
-    source, directory, namespace, explicit_namespace, cluster, explicit_cluster, worker, address, maximum, cache, shims = arguments
-    raw = Path(source).read_bytes()
-    require(len(raw) <= 1024 * 1024, 'join token is too large')
-    opaque = raw.strip().decode('ascii')
-    envelope = json.loads(base64.b64decode(opaque, validate=True))
-    require(isinstance(envelope, dict) and set(envelope) == {'namespace', 'cluster', 'serviceNamespace', 'service', 'kubeconfig'}, 'invalid join token fields')
-    for key, limit in (('namespace', 63), ('cluster', 32), ('serviceNamespace', 63), ('service', 63)):
-        name(envelope[key], limit)
-    require(explicit_namespace != '1' or namespace == envelope['namespace'], 'join namespace does not match --namespace')
-    require(explicit_cluster != '1' or cluster == envelope['cluster'], 'join cluster does not match --cluster')
+def prepare(arguments):
+    source, directory, endpoint, worker, address, maximum, cache, shims = arguments
+    with Path(source).open('rb') as token_file:
+        token = token_file.read(25)
+    require(re.fullmatch(rb'[A-Za-z0-9_-]{22}(?:\r?\n)?', token), 'invalid short token')
+    match = re.fullmatch(r'(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})', endpoint)
+    require(match, 'worker enrollment requires --join HOST:PORT')
+    host, port = match.groups()
+    if host.startswith('['):
+        ipaddress.IPv6Address(host[1:-1])
+    elif re.fullmatch(r'[0-9.]+', host):
+        ipaddress.IPv4Address(host)
+    else:
+        name(host.lower(), 253, True)
+    require(1 <= int(port) <= 65535, 'worker enrollment port out of range')
     worker = worker or socket.gethostname().lower()
     name(worker, 253, True)
-    _, server, _, _ = config(envelope['kubeconfig'], {envelope['namespace'], envelope['serviceNamespace']})
     maximum = int(maximum)
     require(1 <= maximum <= 2147483647, '--max-executors must be a positive 32-bit integer')
     require(cache in ('0', '1'), 'invalid object cache setting')
     shims = [value.strip() for value in shims.split(',')]
     require(shims and len(set(shims)) == len(shims) and all(value in ('cri', 'host') for value in shims), '--shims must contain unique cri and/or host values')
-    address = private_address(address) if address else detect_address(server)
+    address = private_address(address) if address else detect_address('https://' + endpoint)
     directory = Path(directory)
-    private_write(directory / 'bootstrap.json', json.dumps(envelope))
-    private_write(directory / 'opaque-token', opaque)
-    private_write(directory / 'join-request.json', json.dumps({'namespace': envelope['namespace'], 'cluster': envelope['cluster'], 'worker': worker, 'address': address, 'maxExecutors': maximum, 'manageObjectCache': cache == '1', 'shims': shims}))
-    private_write(directory / 'namespace', envelope['namespace'])
+    private_write(directory / 'join-request.json', json.dumps({'token': token.rstrip().decode('ascii'), 'worker': worker, 'address': address, 'maxExecutors': maximum, 'manageObjectCache': cache == '1', 'shims': shims}))
     private_write(directory / 'worker', worker)
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, url):
-        return None
+class Rejected(ValueError):
+    pass
 
 
-class Rejected(Exception):
-    def __init__(self, status):
-        self.status = status
+def post_join(target, request, cert_hash=None):
+    # Only the token ID is sent on the initial, unauthenticated connection.
+    # Every credential-bearing request must match the authenticated leaf.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.check_hostname = False
+    tls.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(target.hostname, target.port, context=tls, timeout=10)
+    connection.auto_open = False
+    try:
+        connection.connect()
+        actual = hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()
+        if cert_hash is None:
+            path = '/join/proof'
+        else:
+            if not hmac.compare_digest(actual, cert_hash):
+                raise Rejected('worker enrollment certificate fingerprint mismatch')
+            path = '/join'
+        connection.request('POST', path, json.dumps(request).encode(), {'Content-Type': 'application/json', 'User-Agent': 'Flame-Cluster-Installer'})
+        with connection.getresponse() as response:
+            if response.status >= 500:
+                raise ValueError('worker enrollment service unavailable; retry with the same host state')
+            if response.status >= 300:
+                raise Rejected(f'worker enrollment rejected (HTTP {response.status})')
+            if cert_hash is None:
+                body = response.read(4097)
+                require(response.status == 200 and response.headers.get_content_type() == 'application/json'
+                        and len(body) <= 4096, 'worker enrollment proof mismatch')
+                return response.status, body, actual
+            body = response.read(1024 * 1024 + 1)
+            require(len(body) <= 1024 * 1024, 'enrollment response is too large')
+            return response.status, body, actual
+    except (OSError, http.client.HTTPException):
+        raise ValueError('worker enrollment transport failed; retry with the same host state') from None
+    finally:
+        connection.close()
+
+
+def discover(target, token):
+    def proof_fields(pairs):
+        fields = dict(pairs)
+        require(len(pairs) == 3 and set(fields) == {'namespace', 'cluster', 'proof'}, 'invalid scope')
+        return fields
+
+    key = token.encode('ascii')
+    _, body, cert_hash = post_join(target, {'id': hashlib.sha256(key).hexdigest()[:32]})
+    try:
+        result = json.loads(body.decode('utf-8'), object_pairs_hook=proof_fields)
+        require(isinstance(result, dict), 'invalid scope')
+        namespace, cluster, proof = result['namespace'], result['cluster'], result['proof']
+        name(namespace, 63)
+        name(cluster, 32)
+        require(isinstance(proof, str) and re.fullmatch(r'[0-9a-f]{64}', proof), 'invalid proof')
+    except (ValueError, RecursionError):
+        raise ValueError('worker enrollment proof mismatch') from None
+    message = f'flame-join-v1\n{target.netloc}/{namespace}/{cluster}\n{cert_hash}'.encode('ascii')
+    expected = hmac.new(key, message, hashlib.sha256).hexdigest()
+    require(hmac.compare_digest(proof, expected), 'worker enrollment proof mismatch')
+    return namespace, cluster, cert_hash
 
 
 def enroll(arguments):
-    directory, prefix = map(Path, arguments)
-    envelope = json.loads((directory / 'bootstrap.json').read_text())
+    directory, prefix, systemd = map(Path, arguments[:3])
+    endpoint, namespace, explicit_namespace, cluster, explicit_cluster, adopt = arguments[3:]
+    target = urlsplit('https://' + endpoint)
     payload = json.loads((directory / 'join-request.json').read_text())
-    _, server, credential, tls = config(envelope['kubeconfig'], {envelope['namespace'], envelope['serviceNamespace']})
-    url = f"{server}/api/v1/namespaces/{envelope['serviceNamespace']}/services/http:{envelope['service']}:8081/proxy/join"
+    target_namespace, target_cluster, cert_hash = discover(target, payload['token'])
+    require(explicit_namespace != '1' or namespace == target_namespace, 'join namespace does not match --namespace')
+    require(explicit_cluster != '1' or cluster == target_cluster, 'join cluster does not match --cluster')
+    service = systemd / 'flmlet.service'
+    if service.exists() and adopt != '1':
+        contents = service.read_bytes()
+        identity = f'--worker "{payload["worker"]}" --namespace "{target_namespace}"'.encode('ascii')
+        require(b'# Managed by Flame Cluster setup.sh' in contents and identity in contents,
+                'worker enrollment found an existing flmlet.service with another owner or worker identity; use --adopt-existing explicitly')
+    payload.update(namespace=target_namespace, cluster=target_cluster)
+    private_write(directory / 'namespace', target_namespace)
     state = prefix / 'conf' / 'flmlet'
     created_directories = []
     for candidate in (*reversed(prefix.parents), prefix, prefix / 'conf', state):
@@ -614,35 +681,22 @@ def enroll(arguments):
                 new_key = True
             finally:
                 Path(temporary).unlink()
-        payload.update(enrollmentKey=enrollment_key, token=(directory / 'opaque-token').read_text())
-        encoded = json.dumps(payload).encode()
-        opener = build_opener(HTTPSHandler(context=tls), NoRedirect())
+        payload['enrollmentKey'] = enrollment_key
         deadline = time.monotonic() + 180
         while True:
-            request = Request(url, data=encoded, headers={'Authorization': f'Bearer {credential}', 'Content-Type': 'application/json', 'User-Agent': 'Flame-Cluster-Installer'}, method='POST')
-            try:
-                with opener.open(request, timeout=10) as response:
-                    status = response.status
-                    body = response.read(1024 * 1024 + 1)
-                require(len(body) <= 1024 * 1024, 'enrollment response is too large')
-            except HTTPError as error:
-                if error.code < 500:
-                    raise Rejected(error.code) from None
-                raise ValueError('worker enrollment service unavailable; retry with the same host state') from None
-            except (URLError, OSError, http.client.HTTPException):
-                raise ValueError('worker enrollment transport failed; retry with the same host state') from None
+            status, body, _ = post_join(target, payload, cert_hash)
             if status == 200:
                 accepted = True
                 result = json.loads(body)
                 require(isinstance(result, dict) and set(result) == {'namespace', 'worker', 'kubeconfig'} and result['namespace'] == payload['namespace'] and result['worker'] == payload['worker'], 'enrollment response does not match this worker')
-                durable, _, _, _ = config(result['kubeconfig'], {payload['namespace']})
+                durable = config(result['kubeconfig'], payload['namespace'])
                 private_write(directory / 'kubeconfig', json.dumps(durable))
                 return
             require(status == 202, 'unexpected enrollment response')
             accepted = True
             require(time.monotonic() < deadline, 'worker enrollment is pending; retry with the same host state')
             time.sleep(2)
-    except Rejected as error:
+    except Rejected:
         if not accepted:
             if new_key:
                 key_path.unlink(missing_ok=True)
@@ -653,15 +707,15 @@ def enroll(arguments):
                     candidate.rmdir()
                 except OSError:
                     pass
-        raise ValueError(f'worker enrollment rejected (HTTP {error.status})') from None
+        raise
     finally:
         os.close(lock)
 
 
 try:
     action, *arguments = sys.argv[1:]
-    if action == 'decode':
-        decode(arguments)
+    if action == 'prepare':
+        prepare(arguments)
     elif action == 'enroll':
         enroll(arguments)
     else:
@@ -673,9 +727,7 @@ except (ValueError, TypeError, KeyError, AttributeError, OSError, binascii.Error
     print(f'Flame Cluster: {safe}', file=sys.stderr)
     sys.exit(1)
 PY_ENROLL
-python3 "$work/enrollment.py" decode "$token_file" "$work" "$namespace" "$namespace_set" "$cluster" "$cluster_set" "$worker" "$address" "$max_executors" "$manage_cache" "$shims"
-namespace="$(cat "$work/namespace")"
-worker="$(cat "$work/worker")"
+python3 "$work/enrollment.py" prepare "$token_file" "$work" "$join_endpoint" "$worker" "$address" "$max_executors" "$manage_cache" "$shims"
 case "$(uname -m)" in x86_64|amd64) architecture=amd64 ;; aarch64|arm64) architecture=arm64 ;; *) fail 'unsupported worker CPU architecture' ;; esac
 asset="flmlet-linux-$architecture.tar.gz"
 fetch SHA256SUMS
@@ -683,13 +735,9 @@ fetch "$asset"
 verify "$asset"
 extract "$asset"
 [ -x "$work/bin/flmlet" ] || fail 'flmlet is missing from the release archive'
-if [ -e "$systemd_dir/flmlet.service" ]; then
-    if ! grep -F '# Managed by Flame Cluster setup.sh' "$systemd_dir/flmlet.service" >/dev/null \
-        || ! grep -F -- "--worker \"$worker\" --namespace \"$namespace\"" "$systemd_dir/flmlet.service" >/dev/null; then
-        [ "$adopt" -eq 1 ] || fail 'existing flmlet.service has another owner or worker identity; use --adopt-existing explicitly'
-    fi
-fi
-python3 "$work/enrollment.py" enroll "$work" "$prefix"
+python3 "$work/enrollment.py" enroll "$work" "$prefix" "$systemd_dir" "$join_endpoint" "$namespace" "$namespace_set" "$cluster" "$cluster_set" "$adopt"
+namespace="$(cat "$work/namespace")"
+worker="$(cat "$work/worker")"
 set -- --worker "$worker" --namespace "$namespace" --prefix "$prefix" --kubeconfig "$work/kubeconfig" --systemd-dir "$systemd_dir" --check
 [ "$adopt" -eq 0 ] || set -- "$@" --adopt-existing
 "$work/bin/flmlet" "$@" >/dev/null || fail 'flmlet preflight failed; enrollment state retained for retry'

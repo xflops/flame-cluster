@@ -74,7 +74,10 @@ In-flight calls keep their original connection.
 
 Standalone join files use `FLAME_JOIN_TOKEN_FILE` and `FLAME_JOIN_EXPIRY_FILE`
 together. File catalog entries can use corresponding `joinTokenFile` and
-`joinExpiryFile` fields. File and managed Kubernetes join sources cannot be
+`joinExpiryFile` fields. Mount both files alongside `endpoint`
+from the same Secret. All three files must resolve to the same directory so
+a rotation cannot combine a new endpoint with an old token.
+File and managed Kubernetes join sources cannot be
 mixed for one connection. This environment/file-token mode requires no
 Kubernetes credentials for FLM operations. Nodes requires a configured namespace
 and Flame resource name, plus the scoped FlameWorker read identity. Without it,
@@ -120,14 +123,23 @@ partial results.
 
 Join responses are generated on demand. Missing, denied, malformed, or expired
 credentials return HTTP 503 without a command. All API responses use
-`Cache-Control: no-store`. The copied join command downloads the cluster
-installer from xflops.io and runs it on the worker host:
+`Cache-Control: no-store`. The selected Flame's `<cluster>-join` Secret carries
+the `endpoint` (`host:port/namespace/cluster`), a 22-character base64url
+`token` and an RFC 3339 expiry (`expiresAt`). The console checks that the endpoint
+belongs to the selected namespace and cluster. Only the host and port appear
+in `--join`. The operator uses the token to identify the Flame.
+
+The command downloads the cluster installer from xflops.io. In this example,
+`TOKEN` stands for the short-lived token displayed in Settings.
 
 ```sh
-curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join 'TOKEN'
+curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- \
+  --join 'mgr.example:30444' --token 'TOKEN'
 ```
 
-Flmlet installs FEM, writes configuration, and activates the selected services.
+The installer uses the token to verify the enrollment service’s TLS certificate
+before sending credentials. Enrollment returns a worker-specific kubeconfig. Flmlet installs
+FEM, writes configuration, and activates the selected services.
 
 Settings also downloads the selected Flame's `flame.yaml`. Each request reads
 the current configured Secret; the response uses `application/yaml`, attachment

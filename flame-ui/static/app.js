@@ -385,7 +385,7 @@ function renderData() {
       : 'Client configuration is unavailable for this Flame.'}</p><button class="button" id="download-config" ${!clientConfigAvailable || state.downloading ? 'disabled' : ''}>${state.downloading ? 'Downloading…' : 'Download flame.yaml'}</button><p id="download-status" role="status">${e(state.downloadStatus)}</p></section>`;
     const downloadConnectionId = state.connectionId;
     const join = state.join && Date.parse(state.join.expiresAt) > Date.now() ? state.join : null;
-    cards += `<section class="settings-card" aria-label="Join a node"><h3>Join a node</h3><p>Run this command on the worker host. It downloads the installer; Flmlet installs and configures its Flame runtime.</p>${join
+    cards += `<section class="settings-card" aria-label="Join a node"><h3>Join a node</h3><p>Run this command on the worker host. Keep the short-lived token private. The installer verifies the enrollment service automatically.</p>${join
       ? `<pre><code id="join-command">${e(join.command)}</code></pre><p>Expires ${e(new Date(join.expiresAt).toLocaleString())}. Refresh to get the latest command.</p><button class="button" id="copy-join">Copy join command</button><span id="copy-status" role="status"></span>`
       : `<p>${e(state.errors.join || (state.loading ? 'Loading join command…' : 'Join command unavailable. Refresh to retry.'))}</p>`}</section>`;
     updateContent(cards);

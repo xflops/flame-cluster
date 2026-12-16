@@ -36,31 +36,60 @@ wait_cluster_ready() {
   echo 'Cluster did not return to Ready with published control-plane TLS trust' >&2
   return 1
 }
-bootstrap_token() {
-  local output="${1:?token output path required}"
+# The Secret contains the full scope. Only pass HOST:PORT to the installer.
+bootstrap_credentials() {
+  local output="${1:?credential path required}" previous="${2:-}"
   for attempt in {1..90}; do
     if "${kube[@]}" get secret "$flame_name-join" -o json \
-      | jq -er '.data.token | @base64d' > "$output" 2>/dev/null; then return; fi
+      | jq -e '.data | {endpoint:(.endpoint|@base64d|split("/")[0]),token:(.token|@base64d)}
+        | select(.token|test("^[A-Za-z0-9_-]{22}$"))' \
+          > "$output" 2>/dev/null; then
+      if [[ -z "$previous" ]] || jq -se '.[0].token != .[1].token' "$previous" "$output" >/dev/null; then return; fi
+    fi
     sleep 2
   done
-  echo 'Operator did not publish the cluster join token' >&2
+  echo 'Operator did not publish current join credentials' >&2
   return 1
 }
+
+# Keep the token out of Docker argv, shell traces and result artifacts.
+run_join() {
+  local credentials="$1" limit="$2" endpoint
+  shift 2
+  endpoint="$(jq -er .endpoint "$credentials")"
+  jq -er .token "$credentials" | timeout "$limit" docker exec -i "$worker" sh -ec '
+    umask 077
+    token_file="$(mktemp)"
+    trap '\''rm -f "$token_file"'\'' EXIT
+    cat > "$token_file"
+    sh /ci/setup.sh --token-file "$token_file" --artifacts-dir /ci-artifacts "$@"
+  ' join --join "$endpoint" "$@"
+}
+
 join_worker() (
   set -euo pipefail
   umask 077
-  local runtime="${1:?runtime required}" label="${2:-join}" token_file address
+  local runtime="${1:?runtime required}" label="${2:-join}" credentials address
   mkdir -p "$runtime/secrets"
-  token_file="$(mktemp "$runtime/secrets/flmlet-token.XXXXXX")"
-  trap 'rm -f "$token_file"' EXIT
-  bootstrap_token "$token_file"
-  chmod 0600 "$token_file"
+  credentials="$(mktemp "$runtime/secrets/flmlet-join.XXXXXX")"
+  trap 'rm -f "$credentials"' EXIT
+  bootstrap_credentials "$credentials" || return 1
   address="$(docker inspect "$worker" --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}')"
-  docker cp "$token_file" "$worker:/tmp/flmlet-join.token"
-  # No Worker exists before the first join. The operator creates its scoped identity.
-  # Explicitly adopt the fixture's prepared upstream runtime and vendor units.
-  # Allow the upstream installer its bounded runtime before configuration/restart.
-  # Keep the inline token out of Docker argv, command traces, and result artifacts.
-  timeout 2100 docker exec "$worker" sh -ec 'set +x; trap '\''rm -f /tmp/flmlet-join.token'\'' EXIT; sh /ci/setup.sh --join "$(cat /tmp/flmlet-join.token)" --artifacts-dir /ci-artifacts --prefix /usr/local/flame --adopt-existing --worker flame-ci-worker --address "$1" --manage-object-cache --max-executors 2 --shims host' join "$address" \
+  # Adopt the fixture's prepared runtime and vendor units. The operator creates
+  # the worker and its scoped identity on the first join.
+  run_join "$credentials" 2100 --prefix /usr/local/flame --adopt-existing --worker "$worker" \
+    --address "$address" --manage-object-cache --max-executors 2 --shims host \
     > "$runtime/flmlet-$label.log" 2>&1
 )
+
+expect_join_rejected() {
+  local credentials="$1" probe="$2" log="$3" expected="$4" rejected=0
+  shift 4
+  run_join "$credentials" 90 --prefix "/tmp/$probe" --systemd-dir "/tmp/$probe-units" \
+    --worker "$probe" --address 192.168.250.250 "$@" > "$log" 2>&1 || rejected=$?
+  [[ "$rejected" != 0 && "$rejected" != 124 && "$rejected" != 137 ]]
+  grep -Fq "$expected" "$log"
+  local created
+  created="$(kubectl get flameworkers -A --field-selector="metadata.name=$probe" -o name)"
+  [[ -z "$created" ]] || { echo 'Rejected token created a worker' >&2; exit 1; }
+}

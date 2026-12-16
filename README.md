@@ -31,18 +31,22 @@ curl -fsSL https://xflops.io/cluster/setup.sh | sh
 Setup uses the active kubeconfig server for Kubernetes access and the
 session-manager/cache NodePort host. Defaults require no values file; `--values`
 is optional. SREs prepare the dependencies described below. The operator generates
-a cluster join token and renews it every 15 minutes. Open the UI at `/`, select
-a namespace in the selector, open **Settings**, and copy the **Join a node**
-command. Run it on the prepared worker host; it fetches the hosted installer:
+a 22-character join token for each Flame and renews it every 15 minutes.
+Select the Flame's namespace in the UI and copy the entire command from
+**Settings → Join a node**. Run it on the prepared worker host.
 
 ```sh
-curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '<token>'
+curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- \
+  --join 'flm-mgr:30444' --token '<token>'
 ```
 
-Use the actual command from Settings; no local installer or `kubectl` token
-lookup is needed. Settings also offers **Download flame.yaml** for the selected
-namespace. The downloaded bundle contains its client certificate and private
-key; keep the file private. Flmlet runs
+The token selects the Flame and namespace. The installer verifies their
+names and the operator's TLS certificate before sending credentials.
+Workers need access to the operator on TCP `30444` by default and to the
+Kubernetes API. Settings also offers
+**Download flame.yaml** for the selected namespace. Keep the downloaded
+bundle private because it contains the client certificate and private key.
+Flmlet runs
 upstream `flame/setup.sh --join` to install FEM and its systemd units, then writes
 the cluster config and restarts FEM with that configuration.
 

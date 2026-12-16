@@ -29,9 +29,9 @@ New workers enable both CRI and Host shims by default (`cri,host`), including
 Host execution as root. The SRE supplies and secures the CRI runtime and its
 network configuration; setup does not install the CRI runtime. Flmlet installs
 FEM through the trusted upstream Flame installer, including its systemd units,
-then writes configuration and restarts its services. Users select shims with
-`setup.sh --join TOKEN --shims cri`, `--shims host`, or
-`--shims cri,host`, or configure `FlameWorker.spec.shims` directly.
+then writes configuration and restarts its services. Append `--shims cri`,
+`--shims host` or `--shims cri,host` to the join command. You can also
+configure `FlameWorker.spec.shims` directly.
 
 flmlet manages host services as root. Host-shim tasks inherit the FEM service
 identity, currently root, so Host mode requires workload authors to be trusted
@@ -91,22 +91,40 @@ Mounted bundles follow certificate rotation; copies exported to a host must be
 refreshed separately before their embedded certificate expires. The FLM server
 certificate lasts 30 days (`720h`) and renews eight hours before expiry.
 
-The operator renews cluster join tokens every fifteen minutes. The token grants
-access to enrollment through the Kubernetes HTTPS Service proxy and is exchanged
-for a worker-specific identity. That identity can read its named worker and
-cluster and patch its own worker status; it cannot read Secrets. Re-enrollment
+The operator generates a random 128-bit join token for each Flame every
+15 minutes. Anyone with the current token can enroll new workers in that
+Flame until it rotates or expires. Restrict the operator's HTTPS NodePort
+(`30444` by default) to trusted worker networks. Obtain the entire command
+over a trusted channel. Anyone with the current token can also produce the
+operator's enrollment proof.
+
+The installer sends only a token ID to HTTPS `POST /join/proof`. This ID is
+the first 32 lowercase hexadecimal characters of the SHA-256 digest of the
+ASCII token. The operator looks up the `flame.xflops.io/join-id` label,
+requires exactly one matching Secret, verifies its owner and recomputes the
+ID from the current token. It returns the namespace, Flame name and proof.
+
+The proof uses the ASCII token as the HMAC-SHA256 key. The message is
+`flame-join-v1`, the full `HOST:PORT/NAMESPACE/CLUSTER` endpoint and the
+lowercase hexadecimal SHA-256 digest of the operator's DER-encoded TLS
+certificate, separated by line feeds. The installer verifies the proof
+against the certificate it received, then pins that certificate for
+`POST /join` and all retries.
+If verification fails, it withholds the token and private host enrollment key.
+
+The operator checks the token against the requested namespace and cluster,
+then returns a worker-specific kubeconfig over the pinned connection.
+That identity can read its named worker and cluster and patch its own
+worker status. It cannot read Secrets. Re-enrollment
 also requires the existing host's private enrollment key. Disabled/deleting
 worker credentials revoke independently of unrelated cluster errors.
 
 Join tokens, enrollment keys and worker kubeconfigs are credentials. Restrict
-Secret access and keep host state private. Settings' join command fetches
-`https://xflops.io/cluster/setup.sh` and pipes it to `sudo sh -s -- --join TOKEN`;
-no pre-downloaded script is required. `--join TOKEN` places the token in
-the process argument list, where local users may be able to read it. On shared
-hosts use `--join --token-file FILE` with a private token file to avoid that
-argument exposure. Installer tracing and output do not intentionally print
-credentials. The API-server-to-operator proxy hop uses the trusted cluster
-network; the operator also validates the current opaque token and expiry.
+Secret access and keep host state private. `--token TOKEN` can expose the
+token through shell history and process arguments. On shared hosts, store
+just the token in a private file with mode `0600`. Replace `--token TOKEN`
+in the copied command with `--token-file FILE`, retaining the `--join` address.
+Remove the file after enrollment.
 
 ## Publishing
 

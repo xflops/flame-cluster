@@ -132,6 +132,7 @@ spec:
             items:
               - {key: token, path: token}
               - {key: expiresAt, path: expiresAt}
+              - {key: endpoint, path: endpoint}
         {{- end }}
         {{- if or $tls.caConfigMap $tls.secretName }}
         - name: flame-tls

@@ -41,20 +41,22 @@ spec:
             capabilities:
               drop: [ALL]
           ports:
-            - name: http
+            - name: https
               containerPort: 8081
           env:
-            - name: OPERATOR_SERVICE_NAME
-              value: {{ include "flame-operator.fullname" . | quote }}
+            - name: JOIN_NODE_PORT
+              value: {{ .Values.join.nodePort | quote }}
+            - name: JOIN_HOST
+              value: {{ .Values.join.host | quote }}
             - name: OPERATOR_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
 
           readinessProbe:
-            httpGet: {path: /readyz, port: http}
+            httpGet: {path: /readyz, port: https, scheme: HTTPS}
           livenessProbe:
-            httpGet: {path: /healthz, port: http}
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

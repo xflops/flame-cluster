@@ -23,8 +23,11 @@ cluster:
   service:
     type: ClusterIP
     port: 3000
-  # Used only for an external endpoint with flames: [].
   join:
+    # Reserve the operator's enrollment port when allocating Flame ports.
+    # Keep this in sync with flame-operator's join.nodePort.
+    nodePort: 30444
+    # Used only for an external endpoint with flames: [].
     secretName: ""
   # External endpoint configuration when flames is empty.
   # With one managed flame, endpoint optionally overrides its direct FLM address.

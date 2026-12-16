@@ -422,6 +422,15 @@ async fn volumes_use_one_native_page_on_the_selected_flame_and_expose_only_inven
     }
 }
 
+const JOIN_TOKEN: &str = "-_0123456789abcdefghig";
+const OTHER_JOIN_TOKEN: &str = "ZYXWVUTSRQPONMLKJIHGFA";
+
+fn join_command(endpoint: &str, token: &str) -> String {
+    format!(
+        "curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '{endpoint}' --token '{token}'"
+    )
+}
+
 #[tokio::test]
 async fn join_command_reads_rotating_credentials_and_refuses_expired_or_invalid_tokens() {
     let directory = tempfile::tempdir().unwrap();
@@ -437,13 +446,18 @@ async fn join_command_reads_rotating_credentials_and_refuses_expired_or_invalid_
     );
     let expiry = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
     std::fs::write(&expiry_file, &expiry).unwrap();
-    for token in ["Zmlyc3Q=", "cm90YXRlZA=="] {
+    let endpoint_file = directory.path().join("endpoint");
+    for (authority, token) in [
+        ("mgr.example:30444", JOIN_TOKEN),
+        ("[2001:db8::1]:30444", OTHER_JOIN_TOKEN),
+    ] {
+        std::fs::write(&endpoint_file, format!("{authority}/team-a/flame")).unwrap();
         std::fs::write(&token_file, token).unwrap();
         let (status, data) = get(app.clone(), "/api/join").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             data,
-            json!({"command":format!("curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '{token}'"),"expiresAt":expiry})
+            json!({"command":join_command(authority, token),"expiresAt":expiry})
         );
         let (_, connection) = get(app.clone(), "/api/connection").await;
         assert_eq!(
@@ -451,18 +465,47 @@ async fn join_command_reads_rotating_credentials_and_refuses_expired_or_invalid_
             json!({"endpoint":"http://127.0.0.1:9","displayName":"Flame","clientConfigAvailable":false})
         );
     }
-    for token in ["", "unsafe'$(id)", "not base64"] {
+    for token in [
+        "",
+        "unsafe'$(id)",
+        "not base64",
+        "Zmlyc3Q=",
+        "ZYXWVUTSRQPONMLKJIHGF/",
+        "ZYXWVUTSRQPONMLKJIHGFAA",
+    ] {
         std::fs::write(&token_file, token).unwrap();
         let (status, data) = get(app.clone(), "/api/join").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(data.get("command").is_none());
     }
-    std::fs::write(&token_file, "ZXhwaXJlZA==").unwrap();
+    std::fs::write(&token_file, JOIN_TOKEN).unwrap();
+    for endpoint in [
+        "https://mgr:30444/team-a/flame",
+        "mgr:30444",
+        "mgr:30444/team-a",
+        "mgr/team-a/flame",
+        "mgr:0/team-a/flame",
+        "mgr:030444/team-a/flame",
+        "mgr:65536/team-a/flame",
+        "user@mgr:30444/team-a/flame",
+        "10.0.0.256:30444/team-a/flame",
+        "[bad]:30444/team-a/flame",
+        "mgr:30444/../flame",
+        "mgr:30444/team-a/123456789012345678901234567890123",
+        "mgr:30444/team-a/flame/extra",
+        "mgr:30444/team-a/flame'$(id)",
+    ] {
+        std::fs::write(&endpoint_file, endpoint).unwrap();
+        let (status, data) = get(app.clone(), "/api/join").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{endpoint}");
+        assert!(!data.to_string().contains(JOIN_TOKEN));
+    }
+    std::fs::write(&endpoint_file, "mgr:30444/team-a/flame").unwrap();
     for expiry in ["2020-01-01T00:00:00Z", "invalid"] {
         std::fs::write(&expiry_file, expiry).unwrap();
         let (status, data) = get(app.clone(), "/api/join").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(!data.to_string().contains("ZXhwaXJlZA=="));
+        assert!(!data.to_string().contains(JOIN_TOKEN));
     }
 }
 
@@ -482,7 +525,8 @@ async fn join_command_does_not_mix_projected_secret_generations() {
     for generation in ["old", "new"] {
         let path = directory.path().join(generation);
         std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("token"), "dG9rZW4=").unwrap();
+        std::fs::write(path.join("token"), JOIN_TOKEN).unwrap();
+        std::fs::write(path.join("endpoint"), "mgr:30444/team-a/flame").unwrap();
         std::fs::write(
             path.join("expiresAt"),
             (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
@@ -492,7 +536,8 @@ async fn join_command_does_not_mix_projected_secret_generations() {
     let token_file = directory.path().join("token");
     let expiry_file = directory.path().join("expiresAt");
     symlink("old/token", &token_file).unwrap();
-    symlink("new/expiresAt", &expiry_file).unwrap();
+    symlink("old/expiresAt", &expiry_file).unwrap();
+    symlink("new/endpoint", directory.path().join("endpoint")).unwrap();
     let mut config = ConnectionConfig::new("http://127.0.0.1:9");
     config.join_token_file = Some(token_file);
     config.join_expiry_file = Some(expiry_file);
@@ -543,11 +588,14 @@ async fn configured_flames_keep_resources_mutations_and_join_credentials_isolate
     let directory = tempfile::tempdir().unwrap();
     let expiry = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
     for (id, token, state) in [
-        ("first", "Zmlyc3Q=", &mut first),
-        ("second", "c2Vjb25k", &mut second),
+        ("first", JOIN_TOKEN, &mut first),
+        ("second", OTHER_JOIN_TOKEN, &mut second),
     ] {
-        let token_path = directory.path().join(format!("{id}-token"));
-        let expiry_path = directory.path().join(format!("{id}-expiry"));
+        let files = directory.path().join(id);
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("endpoint"), format!("mgr:30444/team/{id}")).unwrap();
+        let token_path = files.join("token");
+        let expiry_path = files.join("expiresAt");
         std::fs::write(&token_path, token).unwrap();
         std::fs::write(&expiry_path, &expiry).unwrap();
         state.join_token_file = Some(token_path);
@@ -599,21 +647,16 @@ async fn configured_flames_keep_resources_mutations_and_join_credentials_isolate
         ["sessions", "tasks:open", "close:open"]
     );
     for (path, token) in [
-        ("/api/join", "Zmlyc3Q="),
-        ("/api/connections/flame-1/join", "Zmlyc3Q="),
-        ("/api/connections/flame-0/join", "c2Vjb25k"),
+        ("/api/join", JOIN_TOKEN),
+        ("/api/connections/flame-1/join", JOIN_TOKEN),
+        ("/api/connections/flame-0/join", OTHER_JOIN_TOKEN),
     ] {
         let (status, body) = get(app.clone(), path).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["command"],
-            format!(
-                "curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '{token}'"
-            )
-        );
+        assert_eq!(body["command"], join_command("mgr:30444", token));
     }
     std::fs::write(
-        directory.path().join("second-expiry"),
+        directory.path().join("second/expiresAt"),
         "2020-01-01T00:00:00Z",
     )
     .unwrap();
@@ -705,10 +748,17 @@ async fn managed_join_lookups_are_exact_and_isolated_to_each_flame_namespace() {
     let paths = Arc::new(Mutex::new(Vec::new()));
     let first_path = "/api/v1/namespaces/flame-1/secrets/flame-1-join";
     let second_path = "/api/v1/namespaces/flame-2/secrets/flame-2-join";
-    for (path, token) in [(first_path, "Zmlyc3Q="), (second_path, "c2Vjb25k")] {
+    for (path, id, token) in [
+        (first_path, "flame-1", JOIN_TOKEN),
+        (second_path, "flame-2", OTHER_JOIN_TOKEN),
+    ] {
         let secret = Secret {
             data: Some(BTreeMap::from([
                 ("token".into(), ByteString(token.as_bytes().to_vec())),
+                (
+                    "endpoint".into(),
+                    ByteString(format!("10.1.2.3:30444/{id}/{id}").into_bytes()),
+                ),
                 ("expiresAt".into(), ByteString(expiry.as_bytes().to_vec())),
                 (
                     "tls.key".into(),
@@ -776,23 +826,27 @@ async fn managed_join_lookups_are_exact_and_isolated_to_each_flame_namespace() {
     assert!(!catalog.to_string().contains("joinSecret"));
     assert!(!catalog.to_string().contains("PRIVATE_KEY"));
     for (uri, token) in [
-        ("/api/join", "Zmlyc3Q="),
-        ("/api/connections/flame-2/join", "c2Vjb25k"),
+        ("/api/join", JOIN_TOKEN),
+        ("/api/connections/flame-2/join", OTHER_JOIN_TOKEN),
     ] {
         let (status, body) = get(app.clone(), uri).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["command"],
-            format!(
-                "curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '{token}'"
-            )
-        );
+        assert_eq!(body["command"], join_command("10.1.2.3:30444", token));
         assert!(!body.to_string().contains("PRIVATE_KEY"));
     }
     assert_eq!(paths.lock().unwrap().as_slice(), [first_path, second_path]);
+    for scope in ["flame-1/flame-2", "flame-2/flame-1"] {
+        secrets.lock().unwrap().get_mut(second_path).unwrap().1["data"]["endpoint"] =
+            serde_json::to_value(ByteString(format!("mgr:30444/{scope}").into_bytes())).unwrap();
+        let (status, body) = get(app.clone(), "/api/connections/flame-2/join").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.to_string().contains(OTHER_JOIN_TOKEN));
+    }
     {
         let mut sources = secrets.lock().unwrap();
         let second = sources.get_mut(second_path).unwrap();
+        second.1["data"]["endpoint"] =
+            serde_json::to_value(ByteString(b"mgr:30444/flame-2/flame-2".to_vec())).unwrap();
         second.1["data"]["expiresAt"] =
             serde_json::to_value(ByteString(b"2020-01-01T00:00:00Z".to_vec())).unwrap();
     }

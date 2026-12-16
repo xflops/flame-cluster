@@ -21,14 +21,13 @@ For each cluster, the operator manages one session-manager Deployment, a
 retained PVC, configuration, a NodePort Service, external cache Services and
 EndpointSlices, cert-manager Certificates, EnvoyProxy, Gateway, HTTPRoutes, and
 client identity policies. It registers hosts through rotating join tokens and
-issues worker credentials. SREs prepare host workload runtimes and networking;
-`setup.sh --join TOKEN`
-creates a namespaced `FlameWorker` and generates FEM configuration. Copy the
-current command and expiration from the UI's **Settings → Join a node** section.
-The local
-`flmlet` installs FEM using upstream Flame setup with service startup suppressed,
-prepares the cluster configuration, then starts and reconciles host systemd services and reports actual service and Flame
-registration health.
+issues worker credentials. SREs prepare host workload runtimes and networking.
+Copy the current command from **Settings → Join a node** and run it on the
+worker before expiry. This creates a namespaced `FlameWorker` and generates
+FEM configuration. The local `flmlet` installs FEM using upstream Flame setup
+with service startup suppressed and prepares the cluster configuration.
+It then starts and reconciles host systemd services and reports service
+health and Flame registration status.
 
 `spec.version` selects the session-manager release and defaults to `latest`.
 An explicit `spec.image` overrides the default image. References are used
@@ -114,12 +113,24 @@ Treat it as a credential and distribute it through SRE-managed access controls.
 Client URI SANs bind namespace, name and object UID; a certificate for a different
 FlameCluster cannot authenticate even when both use the same trusted issuer.
 
-Set `spec.kubernetesEndpoint` to the externally reachable HTTPS Kubernetes API
-address to enable worker enrollment. The operator uses the mounted API CA and
-rotates `<cluster>-join` every 15 minutes using Kubernetes TokenRequest. Its
-`token` key is an opaque installer credential, and `expiresAt` records its
-expiry. The bootstrap identity can only POST to this operator's named Service
-proxy through Kubernetes HTTPS; it cannot read Secrets or create resources.
+Set `spec.kubernetesEndpoint` to the worker-reachable HTTPS Kubernetes API
+address to enable enrollment. The operator exposes HTTPS `POST /join/proof`
+and `POST /join` on a shared NodePort. Helm `join.nodePort` defaults to
+`30444`. The advertised host defaults to the Kubernetes API host.
+Set `join.host` to a reachable
+node IP or hostname if the API host does not route that port.
+
+The operator stores a random 22-character `token` and its `expiresAt` in
+the `<cluster>-join` Secret in each Flame's namespace. The Secret also
+contains the scoped `endpoint` (`HOST:PORT/NAMESPACE/CLUSTER`). The join command
+includes only `HOST:PORT` and the token. The installer sends a token ID to
+`/join/proof`. The operator finds one Secret by its `flame.xflops.io/join-id`
+label, verifies ownership and the token ID, then returns the namespace, Flame
+name and proof. The installer verifies an HMAC over the full endpoint and TLS
+certificate fingerprint before sending credentials. Tokens rotate every
+15 minutes and when the endpoint changes. Each operator process generates
+a new certificate and can prove its identity using the existing token.
+
 The join handler creates a FlameWorker and binds it to a host-generated private
 enrollment key. Retries must present the same key to retrieve that worker's
 credentials. Existing workers cannot be claimed with a fresh cluster token.
@@ -130,9 +141,6 @@ status. No kubeconfig supplied by an SRE is needed. Cluster-token renewal does
 not replace those credentials or restart FEM. Disabling/deleting a Worker
 revokes its identity; flmlet stops its owned services on explicit authorization
 failure and preserves healthy services through transient API/network errors.
-The operator's `OPERATOR_NAMESPACE` and `OPERATOR_SERVICE_NAME` identify the
-join Service. Cross-namespace bootstrap proxy Roles/RoleBindings use owner-UID
-labels and the cluster finalizer for cleanup.
 
 The controller runs one replica with Recreate strategy and has no leader election.
 Unmanaged resources require explicit `adoptExisting: true`; foreign controller

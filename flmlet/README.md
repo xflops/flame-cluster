@@ -19,14 +19,13 @@ fails and its status can still be written. The UI reads this worker status.
 
 The operator renews a cluster join token every fifteen minutes. Copy the current
 join command from **Settings → Join a node** in the UI and run it on the prepared
-worker host. The command fetches the hosted installer; no local `setup.sh` is
-needed. The repository's
-`setup.sh --join "$TOKEN"` uses that token to create its worker through the
-operator, then installs flmlet with a durable, worker-scoped local kubeconfig.
+worker host. The command fetches the hosted installer, which uses the short
+token to verify the operator's TLS certificate before sending credentials.
+It then installs flmlet with a durable, worker-scoped local kubeconfig.
 Renewing the cluster bootstrap token does not disrupt already joined workers.
-The selected namespace's token chooses the Flame, for example
-`flame-1/flame-1`. Worker identity and status access remain in that namespace;
-another namespace's objects and client Secrets are forbidden.
+Flames can share one `--join HOST:PORT` address. The installer discovers
+the namespace and Flame using the token. Worker identity and status access
+remain in that namespace. Workers cannot access other namespaces or client Secrets.
 Keep tokens and the local kubeconfig private. The worker identity can read only
 its own worker, read the selected FlameCluster, and patch its own status.
 
@@ -44,10 +43,11 @@ release does not provide a tenant security boundary for Host-shim execution.
 
 For slow GitHub release downloads, explicitly select an HTTPS accelerator for
 the runtime archive and its checksum. The default remains the official GitHub
-URLs. For example, replace `<token>` with the current token from Settings:
+URLs. Use the address and token from the same Settings command.
 
 ```sh
-curl -fsSL https://xflops.io/cluster/setup.sh | sudo env FLAME_GITHUB_MIRROR=https://gh-proxy.com/ sh -s -- --join '<token>'
+curl -fsSL https://xflops.io/cluster/setup.sh | sudo env FLAME_GITHUB_MIRROR=https://gh-proxy.com/ sh -s -- \
+  --join 'flm-mgr:30444' --token '<token>'
 ```
 
 `sudo env` passes the setting to the root installer and its flmlet child;

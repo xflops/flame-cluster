@@ -1,4 +1,9 @@
 fullnameOverride: ""
+join:
+  # Workers connect to this NodePort. Override host when the Kubernetes API
+  # address does not route to a node that accepts NodePort traffic.
+  nodePort: 30444
+  host: ""
 image:
   repository: docker.io/xflops/flame-operator
   tag: latest

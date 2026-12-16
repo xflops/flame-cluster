@@ -1,4 +1,4 @@
-//! Short-lived cluster enrollment credentials; joined worker identities stay independent.
+//! Short-lived, per-Flame credentials for the HTTPS enrollment endpoint.
 use crate::{
     Error,
     api::FlameCluster,
@@ -6,97 +6,142 @@ use crate::{
     digest,
     enrollment::CREDENTIAL_LABEL,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::core::v1::{Secret, ServiceAccount};
+use k8s_openapi::api::core::v1::Secret;
 use kube::{
     Api, Client, ResourceExt,
-    api::{DeleteParams, PostParams, Preconditions},
+    api::{DeleteParams, Preconditions},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
+pub(crate) const JOIN_ID: &str = "flame.xflops.io/join-id";
+
+/// A public routing hint. Only possession of the full random token authorizes a join.
+pub(crate) fn join_id(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))[..32].to_owned()
+}
+
 pub const LIFETIME_SECONDS: i64 = 900;
-const CA_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
 #[derive(Clone)]
 pub struct Service {
     pub namespace: String,
-    pub name: String,
+    pub host: Option<String>,
+    pub port: u16,
+    pub cert_hash: String,
 }
 impl Service {
-    pub fn from_env() -> Result<Self, Error> {
+    pub fn from_env(cert_hash: String) -> Result<Self, Error> {
+        let port = std::env::var("JOIN_NODE_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|p| (30000..=32767).contains(p))
+            .ok_or_else(|| Error::Invalid("JOIN_NODE_PORT must be in 30000..32767".into()))?;
         Ok(Self {
             namespace: std::env::var("OPERATOR_NAMESPACE")
                 .map_err(|_| Error::Invalid("OPERATOR_NAMESPACE is required".into()))?,
-            name: std::env::var("OPERATOR_SERVICE_NAME")
-                .map_err(|_| Error::Invalid("OPERATOR_SERVICE_NAME is required".into()))?,
+            host: std::env::var("JOIN_HOST").ok().filter(|s| !s.is_empty()),
+            port,
+            cert_hash,
         })
     }
+
+    pub fn endpoint(&self, cluster: &FlameCluster) -> Result<String, Error> {
+        let api = cluster
+            .spec
+            .kubernetes_endpoint
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("enrollment is disabled".into()))?;
+        let api = flame_api::validation::kubernetes_endpoint(api)
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let uri = api
+            .parse::<axum::http::Uri>()
+            .map_err(|_| Error::Invalid("invalid Kubernetes endpoint".into()))?;
+        let host = self.host.as_deref().or(uri.host()).unwrap_or_default();
+        if !valid_host(host) {
+            return Err(Error::Invalid(
+                "join host must be an IPv4 address, bracketed IPv6 address or DNS hostname".into(),
+            ));
+        }
+        let namespace = cluster
+            .namespace()
+            .ok_or_else(|| Error::Invalid("cluster namespace is missing".into()))?;
+        Ok(format!(
+            "{host}:{}/{namespace}/{}",
+            self.port,
+            cluster.name_any()
+        ))
+    }
 }
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Envelope {
-    pub namespace: String,
-    pub cluster: String,
-    pub service_namespace: String,
-    pub service: String,
-    pub kubeconfig: String,
+
+fn valid_host(host: &str) -> bool {
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    host.len() <= 253
+        && host.split('.').all(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
-fn base_name(cluster: &FlameCluster) -> Result<String, Error> {
-    let uid = cluster
-        .uid()
-        .ok_or_else(|| Error::Invalid("cluster UID is missing".into()))?;
-    Ok(format!("flame-join-{}", &digest(&uid)?[..20]))
-}
+
 pub fn secret_name(cluster: &FlameCluster) -> String {
     format!("{}-join", cluster.name_any())
 }
-pub fn resources(cluster: &FlameCluster, service: &Service) -> Result<Vec<Value>, Error> {
-    let namespace = cluster
-        .namespace()
-        .ok_or_else(|| Error::Invalid("cluster namespace is missing".into()))?;
-    let name = base_name(cluster)?;
-    Ok(vec![
-        json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name,"namespace":namespace},"automountServiceAccountToken":false}),
-        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":name,"namespace":service.namespace},"rules":[{"apiGroups":[""],"resources":["services/proxy"],"resourceNames":[format!("http:{}:8081",service.name)],"verbs":["create"]}]}),
-        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":name,"namespace":service.namespace},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":name},"subjects":[{"kind":"ServiceAccount","name":name,"namespace":namespace}]}),
-    ])
+
+fn field<'a>(secret: &'a Secret, name: &str) -> Option<&'a str> {
+    std::str::from_utf8(&secret.data.as_ref()?.get(name)?.0).ok()
 }
-pub fn expires(secret: &Secret) -> Option<DateTime<Utc>> {
-    let value = secret.data.as_ref()?.get("expiresAt")?;
-    DateTime::parse_from_rfc3339(std::str::from_utf8(&value.0).ok()?)
+fn timestamp(secret: &Secret, name: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(field(secret, name)?)
         .ok()
         .map(|date| date.with_timezone(&Utc))
 }
-pub fn token(secret: &Secret) -> Option<&[u8]> {
-    Some(&secret.data.as_ref()?.get("token")?.0)
+fn expires(secret: &Secret) -> Option<DateTime<Utc>> {
+    timestamp(secret, "expiresAt")
 }
-pub fn valid(secret: &Secret, submitted: &str, now: DateTime<Utc>) -> bool {
-    let Some(expected) = token(secret) else {
-        return false;
-    };
-    let equal = expected.len() == submitted.len()
-        && expected
-            .iter()
-            .zip(submitted.as_bytes())
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0;
-    equal && expires(secret).is_some_and(|expiry| now < expiry)
+pub fn token_format(value: &str) -> bool {
+    value.len() == 22
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
-pub fn needs_rotation(secret: &Secret, now: DateTime<Utc>) -> bool {
-    let issued = secret
-        .data
-        .as_ref()
-        .and_then(|data| data.get("issuedAt"))
-        .and_then(|value| std::str::from_utf8(&value.0).ok())
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok());
-    token(secret).is_none()
-        || expires(secret).is_none_or(|expiry| now >= expiry)
-        || issued.is_none_or(|issued| {
-            now.signed_duration_since(issued).num_seconds() >= LIFETIME_SECONDS
-        })
+
+pub(crate) fn current_token<'a>(
+    secret: &'a Secret,
+    endpoint: &str,
+    now: DateTime<Utc>,
+) -> Option<&'a str> {
+    let issued = timestamp(secret, "issuedAt")?;
+    if field(secret, "endpoint")? != endpoint
+        || now >= expires(secret)?
+        || now < issued
+        || now.signed_duration_since(issued).num_seconds() >= LIFETIME_SECONDS
+    {
+        return None;
+    }
+    let token = field(secret, "token").filter(|token| token_format(token))?;
+    (secret.labels().get(JOIN_ID)? == &join_id(token)).then_some(token)
 }
+
+fn new_token() -> Result<String, Error> {
+    let mut random = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(URL_SAFE_NO_PAD.encode(random))
+}
+
 pub fn kubeconfig(
     namespace: &str,
     endpoint: &str,
@@ -118,90 +163,58 @@ pub fn kubeconfig(
         "contexts":[{"name":context,"context":{"cluster":"flame","user":"flmlet","namespace":namespace}}],"current-context":context}),
     )?)
 }
-/// Return false when enrollment is disabled by missing external API configuration.
+
 pub async fn ensure(
     client: Client,
     cluster: &FlameCluster,
     service: &Service,
-) -> Result<bool, Error> {
-    let Some(endpoint) = cluster.spec.kubernetes_endpoint.as_deref() else {
-        return Ok(false);
-    };
+) -> Result<(), Error> {
     let namespace = cluster.namespace().expect("namespaced cluster");
     let owner = Owner::of(cluster)?;
     let api = Api::<Secret>::namespaced(client.clone(), &namespace);
-    let current = api.get_opt(&secret_name(cluster)).await?;
-    if let Some(secret) = &current {
-        cluster::check_owner(&serde_json::to_value(secret)?, &owner, false)?;
+    let existing = api.get_opt(&secret_name(cluster)).await?;
+    if let Some(secret) = &existing {
+        let ownership = cluster::check_owner(&serde_json::to_value(secret)?, &owner, false);
+        if cluster.spec.kubernetes_endpoint.is_none() && ownership.is_err() {
+            // A disabled cluster has no claim on an unrelated Secret of the same name.
+            return Ok(());
+        }
+        ownership?;
     }
-    for resource in resources(cluster, service)? {
-        let external = resource["metadata"]["namespace"] != namespace;
-        cluster::apply_managed(client.clone(), resource, &owner, false, external).await?;
-    }
-    let now = Utc::now();
-    let config_changed = current.as_ref().is_some_and(|secret| {
-        secret
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get("flame.xflops.io/bootstrap-config"))
-            != Some(&format!(
-                "{endpoint}|{}|{}",
-                service.namespace, service.name
-            ))
-    });
-    if current
+    // Retire the former proxy credentials once, before replacing an old Secret.
+    if existing
         .as_ref()
-        .is_some_and(|secret| !needs_rotation(secret, now))
-        && !config_changed
+        .is_some_and(|s| field(s, "endpoint").is_none())
     {
-        return Ok(true);
+        cleanup(client.clone(), cluster, service).await?;
     }
-    let response: Value=Api::<ServiceAccount>::namespaced(client.clone(),&namespace).create_subresource("token",&base_name(cluster)?,&PostParams::default(),&json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":LIFETIME_SECONDS}})).await?;
-    let jwt = response["status"]["token"]
-        .as_str()
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| Error::Invalid("Kubernetes bootstrap token is not populated".into()))?;
-    let actual_expiry = response["status"]["expirationTimestamp"]
-        .as_str()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|date| date.with_timezone(&Utc))
-        .ok_or_else(|| {
-            Error::Invalid("Kubernetes bootstrap token expiry is not populated".into())
-        })?;
-    let expiry = actual_expiry.min(now + chrono::Duration::seconds(LIFETIME_SECONDS));
-    if expiry <= now {
-        return Err(Error::Invalid(
-            "Kubernetes returned an expired bootstrap token".into(),
-        ));
+    if cluster.spec.kubernetes_endpoint.is_none() {
+        if let Some(secret) = existing {
+            api.delete(&secret_name(cluster), &preconditions(&secret))
+                .await?;
+        }
+        return Ok(());
     }
-    let mut randomness = [0u8; 24];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut randomness)?;
-    let context = format!(
-        "flame-join-{}",
-        randomness
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
-    let envelope = Envelope {
-        namespace: namespace.clone(),
-        cluster: cluster.name_any(),
-        service_namespace: service.namespace.clone(),
-        service: service.name.clone(),
-        kubeconfig: kubeconfig(
-            &namespace,
-            endpoint,
-            &std::fs::read(CA_FILE)?,
-            jwt,
-            &context,
-        )?,
-    };
-    let secret = json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":secret_name(cluster),"namespace":namespace,
-        "labels":{CREDENTIAL_LABEL:"cluster-join"},"annotations":{"flame.xflops.io/bootstrap-config":format!("{endpoint}|{}|{}",service.namespace,service.name)}},"type":"Opaque",
-        "stringData":{"token":STANDARD.encode(serde_json::to_vec(&envelope)?),"issuedAt":now.to_rfc3339(),"expiresAt":expiry.to_rfc3339()}});
+    let endpoint = service.endpoint(cluster)?;
+    let now = Utc::now();
+    if existing
+        .as_ref()
+        .and_then(|s| current_token(s, &endpoint, now))
+        .is_some()
+    {
+        return Ok(());
+    }
+    let token = new_token()?;
+    let expiry = now + chrono::Duration::seconds(LIFETIME_SECONDS);
+    let secret = json!({
+        "apiVersion":"v1", "kind":"Secret", "type":"Opaque",
+        "metadata":{"name":secret_name(cluster),"namespace":namespace,
+                    "labels":{CREDENTIAL_LABEL:"cluster-join",JOIN_ID:join_id(&token)}},
+        "stringData":{"token":token,"endpoint":endpoint,
+                      "issuedAt":now.to_rfc3339(),"expiresAt":expiry.to_rfc3339()}
+    });
     cluster::apply_owned(client, secret, &owner, false).await?;
-    Ok(true)
+    Ok(())
 }
 /// Wake at the token expiry rather than extending its renewal interval by a controller period.
 pub async fn next_delay(
@@ -228,81 +241,210 @@ pub async fn next_delay(
         })
         .unwrap_or(maximum))
 }
-/// Cross-namespace RBAC cannot use namespaced owner references; the cluster finalizer removes it.
+
+fn preconditions(resource: &impl ResourceExt) -> DeleteParams {
+    DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: resource.uid(),
+            resource_version: resource.resource_version(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Older releases created proxy RBAC in the operator namespace, outside the
+/// cluster's garbage collection scope. Only remove objects owned by this UID.
 pub async fn cleanup(
     client: Client,
     cluster: &FlameCluster,
     service: &Service,
 ) -> Result<(), Error> {
     let owner = Owner::of(cluster)?;
-    for resource in resources(cluster, service)? {
-        let namespace = resource["metadata"]["namespace"].as_str().unwrap();
-        if Some(namespace) == owner.namespace.as_deref() {
-            continue;
-        }
-        let api = cluster::dynamic_api(
-            client.clone(),
-            resource["apiVersion"].as_str().unwrap(),
-            resource["kind"].as_str().unwrap(),
-            Some(namespace),
-        )?;
-        let name = resource["metadata"]["name"].as_str().unwrap();
-        if let Some(existing) = api.get_opt(name).await? {
+    let name = format!("flame-join-{}", &digest(&owner.uid)?[..20]);
+    for (version, kind, namespace) in [
+        (
+            "rbac.authorization.k8s.io/v1",
+            "RoleBinding",
+            service.namespace.as_str(),
+        ),
+        (
+            "rbac.authorization.k8s.io/v1",
+            "Role",
+            service.namespace.as_str(),
+        ),
+        (
+            "v1",
+            "ServiceAccount",
+            owner.namespace.as_deref().expect("namespaced cluster"),
+        ),
+    ] {
+        let api = cluster::dynamic_api(client.clone(), version, kind, Some(namespace))?;
+        if let Some(existing) = api.get_opt(&name).await? {
             cluster::check_owner(&serde_json::to_value(&existing)?, &owner, false)?;
-            api.delete(
-                name,
-                &DeleteParams {
-                    preconditions: Some(Preconditions {
-                        uid: existing.uid(),
-                        resource_version: existing.resource_version(),
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await?;
+            api.delete(&name, &preconditions(&existing)).await?;
         }
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn expires_at_boundary_and_rejects_old_token() {
-        let now = Utc::now();
-        let secret:Secret=serde_json::from_value(json!({"data":{"token":STANDARD.encode("new"),"issuedAt":STANDARD.encode(now.to_rfc3339()),"expiresAt":STANDARD.encode((now+chrono::Duration::seconds(900)).to_rfc3339())}})).unwrap();
-        assert!(!needs_rotation(
-            &secret,
-            now + chrono::Duration::seconds(899)
-        ));
-        assert!(needs_rotation(
-            &secret,
-            now + chrono::Duration::seconds(900)
-        ));
-        assert!(valid(&secret, "new", now));
-        assert!(!valid(&secret, "old", now));
-        assert!(!valid(&secret, "new", now + chrono::Duration::seconds(900)));
-    }
-    #[test]
-    fn bootstrap_rights_are_only_named_service_proxy() {
+    use http::{Method, Request, Response};
+    use http_body_util::BodyExt;
+    use kube::client::Body;
+    use std::sync::{Arc, Mutex};
+
+    fn fixture() -> (FlameCluster, Service) {
         let mut cluster = FlameCluster::new(
-            "test",
-            serde_json::from_value(json!({"gateway":{"hostname":"flame.test"}})).unwrap(),
+            "flame-1",
+            serde_json::from_value(json!({
+                "gateway":{"hostname":"flame.test"}, "kubernetesEndpoint":"https://192.168.1.2:6443"
+            }))
+            .unwrap(),
         );
         cluster.metadata.namespace = Some("workers".into());
-        cluster.metadata.uid = Some("uid".into());
-        let resources = resources(
-            &cluster,
-            &Service {
-                namespace: "operator".into(),
-                name: "custom-operator".into(),
-            },
-        )
-        .unwrap();
+        cluster.metadata.uid = Some("test-uid".into());
+        let service = Service {
+            namespace: "operator".into(),
+            host: None,
+            port: 30444,
+            cert_hash: "c".repeat(64),
+        };
+        (cluster, service)
+    }
+
+    #[test]
+    fn endpoint_uses_node_port_and_cluster_scope() {
+        let (mut cluster, mut service) = fixture();
         assert_eq!(
-            resources[1]["rules"],
-            json!([{"apiGroups":[""],"resources":["services/proxy"],"resourceNames":["http:custom-operator:8081"],"verbs":["create"]}])
+            service.endpoint(&cluster).unwrap(),
+            "192.168.1.2:30444/workers/flame-1"
         );
-        assert_eq!(resources[2]["subjects"][0]["namespace"], "workers");
+        cluster.spec.kubernetes_endpoint = Some("https://[fd00::3]:6443/".into());
+        assert_eq!(
+            service.endpoint(&cluster).unwrap(),
+            "[fd00::3]:30444/workers/flame-1"
+        );
+        service.host = Some("flm-mgr".into());
+        service.port = 30445;
+        assert_eq!(
+            service.endpoint(&cluster).unwrap(),
+            "flm-mgr:30445/workers/flame-1"
+        );
+        for invalid in ["host/path", "user@node", "node:80", "a'b", "1.2.3.999", ""] {
+            service.host = Some(invalid.into());
+            assert!(service.endpoint(&cluster).is_err());
+        }
+    }
+
+    #[test]
+    fn short_token_is_random_scoped_and_expires_at_the_boundary() {
+        let now = Utc::now();
+        let token = new_token().unwrap();
+        assert_ne!(new_token().unwrap(), token);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&token).unwrap().len(), 16);
+        let mut secret:Secret=serde_json::from_value(json!({"metadata":{"labels":{JOIN_ID:join_id(&token)}},"data":{
+            "token":STANDARD.encode(&token), "endpoint":STANDARD.encode("endpoint"),
+            "issuedAt":STANDARD.encode(now.to_rfc3339()),"expiresAt":STANDARD.encode((now+chrono::Duration::seconds(900)).to_rfc3339())
+        }})).unwrap();
+        let after = |seconds| now + chrono::Duration::seconds(seconds);
+        assert_eq!(
+            current_token(&secret, "endpoint", after(899)),
+            Some(token.as_str())
+        );
+        assert_eq!(current_token(&secret, "endpoint", after(900)), None);
+        assert_eq!(current_token(&secret, "endpoint", after(-1)), None);
+        assert_eq!(current_token(&secret, "another", now), None);
+        secret.labels_mut().remove(JOIN_ID);
+        assert_eq!(current_token(&secret, "endpoint", now), None);
+    }
+
+    #[tokio::test]
+    async fn disabled_enrollment_ignores_unmanaged_secret() {
+        let (mut cluster, service) = fixture();
+        cluster.spec.kubernetes_endpoint = None;
+        let client = Client::new(
+            tower::service_fn(|request: Request<Body>| async move {
+                assert_eq!(request.method(), Method::GET);
+                assert!(request.uri().path().ends_with("/secrets/flame-1-join"));
+                let secret =
+                    json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"flame-1-join"}});
+                Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                    serde_json::to_vec(&secret).unwrap(),
+                )))
+            }),
+            "default",
+        );
+        ensure(client, &cluster, &service).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_removes_only_owned_proxy_credentials_and_issues_no_bootstrap_jwt() {
+        let (cluster, service) = fixture();
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let observed = deleted.clone();
+        let client = Client::new(
+            tower::service_fn(move |request: Request<Body>| {
+                let observed = observed.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    let name = path.rsplit('/').next().unwrap();
+                    let mut object = json!({"apiVersion":"v1","kind":"Secret","metadata":{
+                    "name":name,"uid":"legacy-uid","resourceVersion":"7",
+                    "labels":{"flame.xflops.io/owner-uid":"test-uid"}}});
+                    match *request.method() {
+                        Method::GET if path.ends_with("/secrets/flame-1-join") => {
+                            object["data"] = json!({"token":STANDARD.encode("previous-format")});
+                        }
+                        Method::GET if name.starts_with("flame-join-") => {
+                            object["kind"] = json!(if path.contains("/rolebindings/") {
+                                "RoleBinding"
+                            } else if path.contains("/roles/") {
+                                "Role"
+                            } else {
+                                "ServiceAccount"
+                            });
+                            if object["kind"] != "ServiceAccount" {
+                                object["apiVersion"] = json!("rbac.authorization.k8s.io/v1");
+                            }
+                        }
+                        Method::DELETE => {
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(
+                                params["preconditions"],
+                                json!({"uid":"legacy-uid","resourceVersion":"7"})
+                            );
+                            observed.lock().unwrap().push(path);
+                            object = json!({"apiVersion":"v1","kind":"Status","status":"Success","code":200});
+                        }
+                        Method::PATCH if path.ends_with("/secrets/flame-1-join") => {
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let data = &spec["stringData"];
+                            assert_eq!(data.as_object().unwrap().len(), 4);
+                            let token = data["token"].as_str().unwrap();
+                            assert!(token_format(token));
+                            assert_eq!(spec["metadata"]["labels"][JOIN_ID], join_id(token));
+                            assert_eq!(data["endpoint"], "192.168.1.2:30444/workers/flame-1");
+                            observed.lock().unwrap().push("issued".into());
+                        }
+                        _ => panic!("unexpected API request: {path}"),
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(Body::from(
+                        serde_json::to_vec(&object).unwrap(),
+                    )))
+                }
+            }),
+            "default",
+        );
+        ensure(client, &cluster, &service).await.unwrap();
+        let requests = deleted.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].contains("/namespaces/operator/rolebindings/flame-join-"));
+        assert!(requests[1].contains("/namespaces/operator/roles/flame-join-"));
+        assert!(requests[2].contains("/namespaces/workers/serviceaccounts/flame-join-"));
+        assert_eq!(requests[3], "issued");
     }
 }

@@ -15,20 +15,33 @@ for index in 1 2; do
   curl -fsS "$base/api/connections/flame-$index/join" > "$runtime/secrets/join-$index.json"
 done
 python3 - "$runtime/secrets" <<'PYJOIN'
-import base64,json,shlex,sys
+import hashlib,json,re,shlex,subprocess,sys
 from pathlib import Path
 root=Path(sys.argv[1])
+credentials=[]
 for index in (1,2):
     result=json.loads((root/f'join-{index}.json').read_text())
     command=shlex.split(result['command'])
     assert command[:9]==['curl','-fsSL','https://xflops.io/cluster/setup.sh','|','sudo','sh','-s','--','--join']
-    token=command[command.index('--join')+1]
-    envelope=json.loads(base64.b64decode(token,validate=True))
-    assert envelope['namespace']==f'flame-{index}'
-    assert envelope['cluster']==f'flame-{index}'
-print('Each join command enrolls only into its selected namespace and Flame.')
+    endpoint,token_flag,token=command[9:]
+    assert token_flag=='--token' and re.fullmatch(r'[A-Za-z0-9_-]{22}',token)
+    assert re.fullmatch(r'[^/\s]+:30444',endpoint)
+    join_id=hashlib.sha256(token.encode('ascii')).hexdigest()[:32]
+    matches=subprocess.check_output([
+        'kubectl','get','secrets','-A','-l',f'flame.xflops.io/join-id={join_id}',
+        '-o','custom-columns=NS:.metadata.namespace,NAME:.metadata.name','--no-headers',
+    ],text=True)
+    assert matches.split()==[f'flame-{index}',f'flame-{index}-join']
+    credentials.append(dict(endpoint=endpoint,token=token))
+first,second=credentials
+assert first['endpoint']==second['endpoint']
+assert first['token']!=second['token']
+(root/'join-cross.json').write_text(json.dumps(first))
 PYJOIN
-rm -f "$runtime/secrets/join-1.json" "$runtime/secrets/join-2.json"
+# A namespace flag cannot redirect the first Flame's token to the second.
+expect_join_rejected "$runtime/secrets/join-cross.json" flame-cross-probe \
+  "$runtime/flmlet-cross-token.log" 'join namespace does not match --namespace' --namespace flame-2
+rm -f "$runtime/secrets/join-"{1,2,cross}.json
 
 # Downloads must match the selected namespace's actual bundle, not another client.
 jq -e 'all(.items[]; .clientConfigAvailable==true)' "$runtime/connections.json" >/dev/null

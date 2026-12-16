@@ -8,6 +8,11 @@ default-run = "flame-operator"
 
 [dependencies]
 axum = "0.8"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 flame-api.workspace = true
 base64 = "0.22"
@@ -21,6 +26,7 @@ tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 sha2.workspace = true
+subtle = "2"
 thiserror.workspace = true
 tracing-subscriber.workspace = true
 

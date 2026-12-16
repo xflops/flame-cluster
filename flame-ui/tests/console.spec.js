@@ -17,7 +17,7 @@ const clusterConfiguration = (name, endpoint) => ({
   cache:{endpoint:`grpc://${name}-cache-bootstrap:9090`},
 });
 const connection = {id:'training',endpoint:'http://flm:8080',displayName:'Training Flame',clientConfigAvailable:true,configuration:clusterConfiguration('training-1','https://training-1-session-manager:8080')};
-const hostedJoin = "curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join 'current-token'";
+const hostedJoin = "curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join 'mgr.example:30444' --token '-_0123456789abcdefghig'";
 const clientBundle = id => `current-context: ${id}\r\ncontexts:\r\n  - name: ${id}\r\n    cluster:\r\n      endpoint: https://${id}:30443\r\n      tls:\r\n        key: PRIVATE-KEY-FIXTURE-${id}\r\n# 火焰\r\n`;
 const scoped = resource => `/api/connections/training/${resource}`;
 async function fixture(page, options={}) {

@@ -36,7 +36,7 @@ gateway:
 
 {{- define "flame-cluster.flames" -}}
 {{- $flames := list -}}
-{{- $ports := dict -}}
+{{- $ports := dict (printf "%v" (default 30444 .Values.cluster.join.nodePort)) true -}}
 {{- $namespaces := dict -}}
 {{- range $index, $entry := .Values.flames -}}
 {{- $flame := mergeOverwrite (include "flame-cluster.flame-defaults" $ | fromYaml) (deepCopy $entry) -}}

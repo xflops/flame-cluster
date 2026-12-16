@@ -17,7 +17,7 @@ Worker hosts need Linux/systemd, Python 3, logrotate, and prepared workload
 runtimes, networking, and storage. Flmlet uses upstream setup to install FEM
 and its systemd units, then writes configuration and restarts FEM. SREs provide
 and secure CRI/CNI. Workers enable both CRI and Host shims by default
-(`cri,host`); Host workloads run as root. Use `setup.sh --join TOKEN --shims cri`
+(`cri,host`). Host workloads run as root. Append `--shims cri` to the join command
 for CRI-only workers, or `--shims host` for Host-only workers.
 
 ## Install
@@ -44,14 +44,14 @@ to `latest` when absent. For direct Helm installs, `image.digest`
 
 `--values FILE` is optional. `--kubeconfig FILE` selects a different kubeconfig;
 otherwise kubectl's current context is used. The installer derives the UI external
-IPv4, gateway host, enrollment API address, and worker frontend address from that
+IPv4, gateway host, Kubernetes API address, and worker frontend address from that
 server endpoint. It removes the HTTPS scheme and API port for the UI address.
 There is no separate UI address option or port-forward requirement.
 
 The current native worker protocol requires an RFC 1918 frontend IPv4. If the
 kubeconfig uses Tailscale or an API-only load balancer, use `--endpoint` for the
 worker-reachable LAN frontend and, when necessary, `--kubernetes-endpoint` for
-enrollment. These overrides do not change the UI's kubeconfig-derived address.
+worker access to Kubernetes. These overrides do not change the UI's kubeconfig-derived address.
 The API certificate must validate against Kubernetes CA trust.
 
 The installer preflights every chart and configured GatewayClass/issuer. It
@@ -112,8 +112,9 @@ locations in addition to healthy, current same-Flame worker caches.
 
 For an external FLM, set `flames: []` and provide `cluster.flame.endpoint` and
 its TLS settings. The management service still runs. Optional standalone join
-files come from `cluster.join.secretName`; this mode does not need Kubernetes
-Secret access.
+files come from `cluster.join.secretName`. Provide the `endpoint`, `token`,
+and `expiresAt` keys in this Secret. The standalone backend reads
+them from a volume and needs no Kubernetes Secret access.
 
 ## Volumes
 
@@ -152,8 +153,8 @@ turning volumes off or changing the driver image.
 
 Each Flame namespace contains its FlameCluster, enrolled FlameWorkers, server
 and client certificates, generated client bundle, join Secret, workload Services,
-and enrollment RBAC. A default first worker joins `flame-1/flame-1` using the
-namespace encoded in its selected join token. Its Kubernetes identity can read
+and worker RBAC. Flames can share a single `--join HOST:PORT` address.
+Each token selects one namespace and Flame. The worker's Kubernetes identity can read
 only its named worker and FlameCluster and patch its own status in that namespace.
 It cannot read client Secrets or objects in another namespace.
 
@@ -198,14 +199,16 @@ Compact density is the default. Navigation is Dashboard → Nodes → Executors 
 Applications → Sessions → Volumes → Settings. Settings provides dedicated blocks for the
 full session-manager configuration as pretty JSON, **Download flame.yaml**, and
 the node join command with its expiration. The join command fetches the hosted
-installer and runs it directly:
+installer and runs it directly.
 
 ```sh
-curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- --join '<token>'
+curl -fsSL https://xflops.io/cluster/setup.sh | sudo sh -s -- \
+  --join 'flm-mgr:30444' --token '<token>'
 ```
 
-Copy the actual command from Settings onto the prepared worker host; no local
-installer or kubectl token lookup is needed. The download reads only that
+Copy the entire command from trusted Settings onto the prepared worker host.
+For shared hosts, see the [private token file option](security.md#enrollment-credentials).
+The **Download flame.yaml** action reads only that
 connection's configured `<flame-name>-client` Secret in its namespace and returns
 the `flame.yaml` entry as an attachment with `Cache-Control: no-store`. It
 contains client credentials; store it privately and replace exported copies
@@ -229,6 +232,17 @@ installs, set the UI chart's `consoleUpstream` to match any changes to the
 management Service name or port.
 
 ## Ports and TLS
+
+Reserve TCP NodePort `30444` once per operator for HTTPS worker enrollment.
+All Flames managed by that operator share the listener. By default, the
+operator advertises the host of each Flame's `spec.kubernetesEndpoint`.
+Workers must reach both this NodePort and the Kubernetes API. For an API-only
+load balancer, set `join.host` in the `flame-operator` Helm chart to a
+worker-reachable Kubernetes node. To change the port, set `join.nodePort`
+on the operator chart and `cluster.join.nodePort` on the cluster chart to
+the same value so Flame services cannot claim the enrollment port.
+Keep this port distinct from every Flame's service ports. Restrict access
+to trusted worker networks.
 
 For the first Flame, native frontend/backend NodePorts are `30080`/`30081`;
 gateway session/cache ports are `30443`/`31443`. Later entries offset each base
@@ -256,10 +270,19 @@ demand, and credential responses use `Cache-Control: no-store`.
 
 ## Worker lifecycle
 
-Join tokens renew every 15 minutes and are exchanged through the Kubernetes
-HTTPS Service proxy for a durable worker-scoped identity. Re-enrollment also
-requires the host's private enrollment key. The namespace in the token selects
-the Flame; explicit worker namespace/name checks reject mismatches.
+The installer sends a token ID to discover the namespace and Flame. It
+uses the token to authenticate the returned names and the operator's TLS
+certificate. If supplied, `--namespace` and `--cluster` must match those
+names. Only after these checks does the installer send credentials to
+the HTTPS enrollment endpoint. The operator checks the token and issues a
+durable worker-scoped identity. Re-enrollment also requires the host's
+private enrollment key. Keep that key when retrying.
+
+Tokens rotate every 15 minutes and survive operator restarts. If a restart
+interrupts enrollment, rerun the command while the token is valid. If the
+command expires or proof verification fails, check the endpoint and copy a
+fresh command from trusted Settings. After upgrading, replace old join
+commands with the new format. Existing workers keep their credentials.
 
 Flmlet installs FEM through the upstream checksum-verified package's bundled
 `setup.sh --join`, with systemd installation enabled. It uses the upstream

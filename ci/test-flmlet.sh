@@ -78,34 +78,21 @@ after_cache="$(worker_pid flame-object-cache.service)"
 # Rotate the short-lived bootstrap identity without disturbing durable worker credentials.
 umask 077
 mkdir -p "$runtime/secrets"
-bootstrap_token "$runtime/secrets/bootstrap-before.token"
+bootstrap_credentials "$runtime/secrets/bootstrap-before.json"
 identity_before="$(worker_exec sha256sum /usr/local/flame/conf/flmlet/kubeconfig | cut -d' ' -f1)"
 "${kube[@]}" patch secret "$flame_name-join" --type merge -p '{"stringData":{"expiresAt":"2000-01-01T00:00:00Z"}}' >/dev/null
-for attempt in {1..90}; do
-  if "${kube[@]}" get secret "$flame_name-join" -o json | jq -er '.data.token|@base64d' > "$runtime/secrets/bootstrap-after.token" \
-    && ! cmp -s "$runtime/secrets/bootstrap-before.token" "$runtime/secrets/bootstrap-after.token"; then break; fi
-  [[ "$attempt" != 90 ]] || exit 1
-  sleep 2
-done
+bootstrap_credentials "$runtime/secrets/bootstrap-after.json" "$runtime/secrets/bootstrap-before.json"
 [[ "$(worker_pid flame-executor-manager.service)" == "$after_fem" ]]
 [[ "$(worker_pid flame-object-cache.service)" == "$after_cache" ]]
 [[ "$(worker_exec sha256sum /usr/local/flame/conf/flmlet/kubeconfig | cut -d' ' -f1)" == "$identity_before" ]]
 wait_worker_ready "$runtime/flmlet-after-token-rotation.json"
 # A retired token must not authorize creation of another worker, even though the
 # original worker continues with its durable scoped identity.
-docker cp "$runtime/secrets/bootstrap-before.token" "$worker:/tmp/flmlet-expired.token"
-worker_exec sh -ec 'mkdir -p /tmp/flmlet-expired/bin /tmp/flmlet-expired-units; ln -s /usr/local/flame/bin/flame-executor-manager /tmp/flmlet-expired/bin/flame-executor-manager'
-address=192.168.250.250
-rejected=0
-timeout 90 docker exec "$worker" sh -ec 'set +x; trap '\''rm -f /tmp/flmlet-expired.token'\'' EXIT; sh /ci/setup.sh --join "$(cat /tmp/flmlet-expired.token)" --artifacts-dir /ci-artifacts --prefix /tmp/flmlet-expired --systemd-dir /tmp/flmlet-expired-units --worker flame-expired-probe --address "$1"' expired "$address" \
-  > "$runtime/flmlet-old-token.log" 2>&1 || rejected=$?
-[[ "$rejected" != 0 && "$rejected" != 124 && "$rejected" != 137 ]]
-grep -Eq 'HTTP (401|403)' "$runtime/flmlet-old-token.log"
-probe="$("${kube[@]}" get flameworker flame-expired-probe --ignore-not-found -o name)"
-[[ -z "$probe" ]] || { echo 'Rotated bootstrap token incorrectly created a new worker' >&2; exit 1; }
+expect_join_rejected "$runtime/secrets/bootstrap-before.json" flame-expired-probe \
+  "$runtime/flmlet-old-token.log" 'worker enrollment rejected (HTTP 403)'
 [[ "$(worker_pid flame-executor-manager.service)" == "$after_fem" ]]
 [[ "$(worker_pid flame-object-cache.service)" == "$after_cache" ]]
-rm -f "$runtime/secrets/bootstrap-before.token" "$runtime/secrets/bootstrap-after.token"
+rm -f "$runtime/secrets/bootstrap-"{before,after}.json
 
 # Revocation may precede the next spec poll. Explicit 401/403 is authoritative.
 "${kube[@]}" patch flameworker "$worker" --type merge -p '{"spec":{"disabled":true}}'

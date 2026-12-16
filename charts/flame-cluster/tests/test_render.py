@@ -22,6 +22,30 @@ def render(values, template=None, check=True, overrides=()):
 
 
 class Render(unittest.TestCase):
+    def test_enrollment_exposes_only_https_and_drops_bootstrap_proxy_rights(self):
+        command = ['helm', 'template', 'flame-operator', str(CHART.parent / 'flame-operator')]
+        text = subprocess.check_output(command, text=True)
+        self.assertIn('type: NodePort', text)
+        self.assertIn('nodePort: 30444', text)
+        self.assertIn('targetPort: https', text)
+        self.assertEqual(text.count('scheme: HTTPS'), 2)
+        self.assertNotIn('services/proxy', text)
+        self.assertNotIn('serviceaccounts/token', text)
+        custom = subprocess.check_output(command + ['--set', 'join.nodePort=30445,join.host=flm-mgr'], text=True)
+        self.assertIn('nodePort: 30445', custom)
+        self.assertIn('value: "30445"', custom)
+        self.assertIn('value: "flm-mgr"', custom)
+        bad = subprocess.run(command + ['--set', 'join.nodePort=0'], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('join.nodePort', bad.stderr)
+
+    def test_standalone_join_projects_the_whole_credential(self):
+        values = {'flames': [], 'cluster': {'flame': {'endpoint': 'http://external:8080'},
+                                           'join': {'secretName': 'external-join'}}}
+        text = render(values, 'deployment.yaml').stdout
+        for key in ['token', 'expiresAt', 'endpoint']:
+            self.assertIn(f'{{key: {key}, path: {key}}}', text)
+
     def test_management_images_use_digest_when_available(self):
         for name in ['flame-operator', 'flame-cluster', 'flame-ui']:
             args = ['helm', 'template', name, str(CHART.parent / name), '--show-only', 'templates/deployment.yaml']
@@ -172,6 +196,14 @@ class Render(unittest.TestCase):
         failure = render(values, check=False)
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn('distinct NodePorts', failure.stderr)
+
+    def test_join_port_is_reserved_for_the_operator(self):
+        for overrides in [{'nodePort': 30444}, {'endpoint': '10.0.0.5:30443'},
+                          {'gateway': {'hostname': 'flame.test', 'cachePort': 30444}}]:
+            values = {'flames': [{'gateway': {'hostname': 'flame.test', 'sessionPort': 31000}, **overrides}]}
+            self.assertIn('distinct NodePorts', render(values, check=False).stderr)
+            values['cluster'] = {'join': {'nodePort': 30446}}
+            render(values)
 
     def test_cluster_service_always_present_for_external_flm(self):
         text = render({'flames': [], 'cluster': {'flame': {'endpoint': 'http://external:8080'}}}).stdout

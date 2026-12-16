@@ -50,7 +50,10 @@ instead of fabricating configuration from connection metadata. The other cards
 provide Download flame.yaml and the current join command/expiration. Downloads
 contain the selected cluster's client configuration and are never rendered in
 the page. The copyable join command downloads the hosted installer, so the worker
-does not need a local setup.sh. Join tokens are loaded only in Settings and are
+does not need a local setup.sh. It includes the enrollment host and port and a
+short-lived 22-character token. The installer verifies the enrollment service
+and discovers the selected Flame using the token.
+Keep the copied command private. Join tokens are loaded only in Settings and are
 never cached across cluster changes. Expired or unavailable tokens do not
 produce a copyable command.
 

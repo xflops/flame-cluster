@@ -150,8 +150,11 @@ with volume support. If a worker already has an older `latest` package
 installed, update that package before enabling volumes.
 
 The service runs `/nfsplugin` from the selected NFS image in a privileged
-container with host networking. FEM and the managed object cache use its private Unix socket at
-`/run/flame-volume-node/node.sock`. The service creates a shared bind mount at
+container with host networking. Flmlet configures FEM and the managed object
+cache with the node socket at `/run/flame-volume-node/node.sock`. Provisioning
+parameters stay in the Session Manager configuration. Upgrade flmlet on all
+workers before adding [volume parameters](../docs/deployment.md#volumes) to
+an existing FlameCluster. The service creates a shared bind mount at
 `/var/lib/flame-volume-node` so NFS mounts appear at the same path for the plugin
 and Flame. Flame stores its publication journals under that directory.
 

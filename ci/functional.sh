@@ -191,12 +191,12 @@ grep -Eq 'Failed:[[:space:]]+0' "$runtime/executor-probe.log"
 # Real SDK App/cache execution, not local mocks or successful empty reads.
 bash ci/test-flamepy.sh "$runtime"
 
-# Use the same SDK build to provision, mount, list, and delete a real NFS volume.
+# The client needs the export directory only to verify backend I/O and cleanup.
 mapfile -t nfs < "$runtime/nfs-fixture.txt"
 docker cp ci/volumes.py "$worker:/tmp/flame-ci-volumes.py"
 timeout 340 env -u FLAME_ENDPOINT -u FLAME_CACHE_ENDPOINT -u FLAME_CA_FILE -u FLAME_CERT_FILE -u FLAME_KEY_FILE -u PYTHONPATH -u GH_TOKEN -u GITHUB_TOKEN \
   PYTHONUNBUFFERED=1 "$runtime/flamepy-venv/bin/python" ci/volumes.py \
-  --worker "$worker" --nfs-server "${nfs[0]}" --nfs-share "${nfs[2]}" --export-dir "${nfs[2]}" \
+  --worker "$worker" --export-dir "${nfs[2]}" \
   --endpoint "https://$node_ip:30080" --ca-file "$runtime/control-plane-ca.crt" --console "$base" \
   --results "$runtime/volumes-e2e-results.json" 2>&1 | tee "$runtime/volumes-e2e.log"
 

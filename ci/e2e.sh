@@ -20,12 +20,19 @@ kubectl -n cert-manager get secret flame-client-ca -o json \
   | jq '{apiVersion:"v1",kind:"ConfigMap",metadata:{name:"flame-client-ca",namespace:"flame-system"},data:{"ca.crt":(.data["ca.crt"]|@base64d)}}' \
   | kubectl apply -f -
 node_ip="$(kubectl get nodes -o json | jq -r '.items[0].status.addresses[]|select(.type=="InternalIP")|.address')"
+mapfile -t nfs < "$runtime/nfs-fixture.txt"
 cat > "$runtime/install-values.yaml" <<VALUES
 flames:
   - name: flame
     storageClass: standard
     endpoint: $node_ip:30080
-    volumes: {driver: nfs}
+    volumes:
+      driver: nfs
+      parameters:
+        server: "${nfs[0]}"
+        share: "${nfs[2]}"
+        onDelete: delete
+        mountPermissions: "0777"
   - name: flame
     storageClass: standard
     endpointHost: $node_ip

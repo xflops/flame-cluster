@@ -129,22 +129,14 @@ def exercise(args):
         client = flamepy.connect(args.endpoint, FlameClientTls(ca_file=str(args.ca_file)))
         connection.callback(client.close)
         with ExitStack() as resources:
-            created = client.create_volume(
-                flamepy.VolumeAttributes(
-                    name=name,
-                    driver=NFS_DRIVER,
-                    parameters={
-                        "server": args.nfs_server,
-                        "share": args.nfs_share,
-                        "onDelete": "delete",
-                        "mountPermissions": "0777",
-                    },
-                )
-            )
+            # The manager selects the configured driver and supplies its CSI parameters.
+            created = client.create_volume(flamepy.VolumeAttributes(name=name))
             export = args.export_dir / str(uuid.UUID(created.id))
             resources.callback(cleanup_volume, client, name, export)
+            assert created.attributes.driver == NFS_DRIVER and not created.attributes.parameters
             volume = wait_for("the NFS volume to become Ready", lambda: ready_volume(client, name))
-            assert volume.id == created.id and volume.driver_name, volume
+            assert volume.id == created.id and volume.driver_name
+            assert not volume.attributes.parameters
             assert export.is_dir(), f"Volume controller did not provision {export}"
 
             client.register_application(
@@ -182,6 +174,7 @@ def exercise(args):
             assert row["id"] == volume.id and row["state"] == "Ready", row
             assert row["driver"] == NFS_DRIVER and row["driverName"] == volume.driver_name, row
             assert row["readOnly"] is False, row
+            assert "parameters" not in row and "volumeContext" not in row
             assert all(row["name"] != name for row in console_page(args.console, "flame-2")["items"])
             check_browser(
                 args.console, name, args.results.with_name("live-volumes-browser-results.json")
@@ -211,8 +204,6 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", required=True)
-    parser.add_argument("--nfs-server", required=True)
-    parser.add_argument("--nfs-share", required=True)
     parser.add_argument("--export-dir", type=Path, required=True)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--ca-file", type=Path, required=True)

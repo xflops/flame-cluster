@@ -99,6 +99,9 @@ pub struct VolumesConfig {
     /// Driver image shared by the controller and worker nodes.
     #[serde(default = "nfs_image")]
     pub image: String,
+    /// Non-secret CSI provisioning defaults passed to the session manager.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

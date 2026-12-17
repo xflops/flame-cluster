@@ -143,7 +143,12 @@ pub fn flame_resources(
         "cache":{"endpoint":format!("grpc://{name}-cache-bootstrap:9090")}
     });
     if let Some(volumes) = &spec.volumes {
-        config["cluster"]["volumes"] = json!({(volumes.driver.name()): VOLUME_CONTROLLER_ENDPOINT});
+        config["cluster"]["volumes"] = json!({
+            (volumes.driver.name()): {
+                "endpoint": VOLUME_CONTROLLER_ENDPOINT,
+                "parameters": volumes.parameters,
+            }
+        });
     }
     let config = serde_yaml::to_string(&config)?;
     let mut output = Vec::new();

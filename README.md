@@ -94,10 +94,11 @@ section shows current cluster CPU, memory, and GPU usage. Navigation is
 Dashboard → Nodes → Executors → Applications → Sessions → Volumes → Settings, with Compact
 density throughout.
 
-Enable NFS volumes for a Flame with `flames[].volumes.driver: nfs`. Helm configures the
-Controller alongside Session Manager, and flmlet runs the matching Node driver
-on enrolled Linux workers through containerd. See [Volume setup](docs/deployment.md#volumes)
-for runtime and NFS export requirements.
+Enable NFS volumes for a Flame with `flames[].volumes.driver: nfs` and set
+`server` and `share` in that entry's `volumes.parameters`. Session Manager
+uses these settings to provision volumes. Flmlet runs the matching node driver
+on workers through containerd. See [Volume setup](docs/deployment.md#volumes)
+for an example and upgrade instructions.
 
 The generated `flame.yaml` client credential lasts one year, with renewal 30 days
 before expiry. Exported copies need a separate refresh. Node join tokens keep

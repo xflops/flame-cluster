@@ -163,6 +163,11 @@ spec:
                     default: registry.k8s.io/sig-storage/nfsplugin:v4.11.0@sha256:ce5b5ccd5eb099dfa2271f771c2dbcb7b51e0670e03a535834855521a2adc791
                     description: Driver image shared by the controller and worker nodes.
                     type: string
+                  parameters:
+                    additionalProperties:
+                      type: string
+                    description: Non-secret CSI provisioning defaults passed to the session manager.
+                    type: object
                 type: object
             required:
             - gateway

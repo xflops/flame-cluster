@@ -68,8 +68,15 @@ flames:
       limits: {cpu: "4", memory: 8Gi}
     nodeSelector: {}
     cacheEndpoints: []
-    # Set driver: nfs to install the volume controller and enable mounts on workers.
-    # Optionally set image to override the default NFS driver image.
+    # To provision NFS volumes, replace the null below with a mapping.
+    # All parameter values are strings. The optional image overrides the driver image.
+    # volumes:
+    #   driver: nfs
+    #   parameters:
+    #     server: nfs.example.test
+    #     share: /exports/flame
+    #     mountPermissions: "0770"
+    #     onDelete: retain
     volumes: null
     gateway:
       hostname: ""

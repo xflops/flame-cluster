@@ -105,7 +105,9 @@ fn volume_controller_shares_only_the_pod_socket_with_session_manager() {
     let config = objects.iter().find(|o| o["kind"] == "ConfigMap").unwrap();
     let yaml: Value =
         serde_yaml::from_str(config["data"]["flame-cluster.yaml"].as_str().unwrap()).unwrap();
-    let endpoint = yaml["cluster"]["volumes"]["nfs"].as_str().unwrap();
+    let driver = &yaml["cluster"]["volumes"]["nfs"];
+    assert_eq!(driver["parameters"], json!({}));
+    let endpoint = driver["endpoint"].as_str().unwrap();
     assert_eq!(endpoint, "unix:///volume-driver/controller.sock");
     let deployment = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
     let pod = &deployment["spec"]["template"]["spec"];
@@ -143,6 +145,46 @@ fn volume_controller_shares_only_the_pod_socket_with_session_manager() {
     }));
     spec.volumes.as_mut().unwrap().image = "--privileged".into();
     assert!(resources::validate_flame("flame", &spec).is_err());
+}
+
+#[test]
+fn provisioning_defaults_are_part_of_the_manager_configuration_hash() {
+    let mut spec = spec();
+    let parameters = json!({
+        "server": "nfs.example.test", "share": "/exports", "mountPermissions": "0770", "onDelete": "retain"
+    });
+    spec.volumes = Some(serde_json::from_value(json!({"parameters":parameters})).unwrap());
+    let render = |spec: &FlameClusterSpec| {
+        let objects = resources::flame_resources(
+            "flame",
+            "flame-system",
+            "cluster-uid",
+            spec,
+            &spec.image,
+            &[],
+        )
+        .unwrap();
+        let config = objects.iter().find(|o| o["kind"] == "ConfigMap").unwrap();
+        let yaml: Value =
+            serde_yaml::from_str(config["data"]["flame-cluster.yaml"].as_str().unwrap()).unwrap();
+        let deployment = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
+        let hash = &deployment["spec"]["template"]["metadata"]["annotations"]["flame.xflops.io/config-hash"];
+        (
+            yaml["cluster"]["volumes"]["nfs"].clone(),
+            hash.as_str().unwrap().to_owned(),
+        )
+    };
+    let (driver, previous) = render(&spec);
+    assert_eq!(
+        driver,
+        json!({"endpoint":"unix:///volume-driver/controller.sock","parameters":parameters})
+    );
+    spec.volumes
+        .as_mut()
+        .unwrap()
+        .parameters
+        .insert("share".into(), "/other".into());
+    assert_ne!(previous, render(&spec).1);
 }
 
 #[test]

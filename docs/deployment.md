@@ -124,30 +124,59 @@ in the complete `flames` list.
 ```yaml
 volumes:
   driver: nfs
+  parameters:
+    server: nfs.example.test
+    share: /exports/flame
+    mountPermissions: "0770"
+    onDelete: retain
   # image: registry.k8s.io/sig-storage/nfsplugin:v4.11.0
 ```
 
-The operator runs the volume controller alongside Session Manager and configures
-the driver over a private Unix socket. Flmlet runs the matching driver on each
-worker. Both components use the pinned default image unless `volumes.image` is
-set. NFS is the supported driver.
+Replace `server` and `share` with the address and path of an existing writable
+NFS export. All values in `volumes.parameters` are strings. Quote numeric modes
+to preserve leading zeros. The example retains the backing directory when
+the volume is deleted. This map is visible in the FlameCluster and ConfigMap,
+so keep secrets out of it.
 
-Use a volume-capable Flame session-manager image and worker release, such as
-the upstream `latest` build containing commit `6f72808e`. On an existing
-installation, change `rolloutRevision` to pick up the new session-manager image.
-Update native worker packages installed before volume support before enabling
-volumes. Flmlet keeps an already installed package when the selected version is
-`latest`.
+The operator runs the volume controller alongside Session Manager and configures
+its private Unix socket and provisioning parameters in `cluster.volumes.nfs`.
+Session Manager uses these parameters for new volumes and rejects requests
+with client-supplied provisioning parameters. Clients can omit the driver
+when using the configured default. Flmlet runs the matching driver on each
+worker and configures the executor manager and object cache with the local
+node socket. Both drivers use the pinned default image unless `volumes.image`
+is set.
 
 The Kubernetes namespace must admit the privileged volume controller container.
 Workers need the system containerd service, `ctr`, and Linux NFS client support. Flmlet
 uses the `flame-volumes` containerd namespace and honors registry configuration
 in `/etc/containerd/certs.d`. The volume controller pod
-and all participating workers must reach an existing writable NFS export.
-When creating a Flame volume, select driver `nfs` and supply the export's
-`server` and `share` parameters. The Volumes page shows the selected Flame's
+and all participating workers must reach the export.
+The Volumes page shows the selected Flame's
 inventory and lifecycle state. Drain sessions and finish volume cleanup before
 turning volumes off or changing the driver image.
+
+### Upgrading an existing volume controller
+
+Flame [20f8ea5](https://github.com/xflops/flame/commit/20f8ea591b3c555d587a729f1cc7c681e987477c)
+changed each controller entry from a socket string to an object with an
+`endpoint` and `parameters`. Upgrading only the Session Manager image or only
+the operator can leave Session Manager unable to read its configuration.
+Coordinate the following steps in a maintenance window.
+
+1. Drain workloads, back up persistent state and save current Helm values.
+   Upgrade `flmlet` on all workers first. Older versions reject the new
+   `spec.volumes.parameters` field. Stage matching Flame worker packages
+   explicitly because `latest` keeps an installed runtime.
+2. Pause the old operator by scaling its Deployment to zero and wait for its
+   pod to exit. Apply the updated FlameCluster CRD. Reconciliation and new
+   worker enrollment pause for every Flame managed by this operator.
+3. Upgrade the cluster chart with the complete `flames` list, setting each
+   volume-enabled Flame's Session Manager image and NFS parameters together.
+   Keep the existing namespaces, storage and export paths.
+4. Upgrade the operator chart and ensure its Deployment returns to one replica.
+   Verify each Session Manager is ready, workers register, and existing volumes
+   are listed before resuming workloads.
 
 ## Per-namespace resources and credentials
 
@@ -302,6 +331,9 @@ worker's credentials and stops its owned services; transient observation errors
 retain healthy services. Foreign units or configuration require explicit adoption.
 
 ## Upgrades and uninstall
+
+For a deployment using the old volume controller format, follow the
+[coordinated upgrade](#upgrading-an-existing-volume-controller) above first.
 
 Apply updated Flame CRDs before upgrading the operator chart; Helm does not
 upgrade existing files in `crds/`:

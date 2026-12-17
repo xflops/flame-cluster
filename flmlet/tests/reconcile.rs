@@ -329,6 +329,24 @@ fn desired_yaml_and_units_use_lan_endpoint_explicit_python_and_worker_settings()
 }
 
 #[test]
+fn controller_parameters_do_not_change_worker_files_or_restart_services() {
+    let mut cluster = volume_cluster();
+    let before = desired(&settings(), &worker(), &cluster).unwrap();
+    cluster
+        .spec
+        .volumes
+        .as_mut()
+        .unwrap()
+        .parameters
+        .insert("server".into(), "nfs.example.test".into());
+    let after = desired(&settings(), &worker(), &cluster).unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
+    );
+}
+
+#[test]
 fn volume_node_uses_a_private_socket_and_shared_host_publication_paths() {
     let settings = settings();
     let cluster = volume_cluster();

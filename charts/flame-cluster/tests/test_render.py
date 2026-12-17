@@ -72,6 +72,20 @@ class Render(unittest.TestCase):
         self.assertIn('  volumes: {}\n', resources)
         self.assertIn('  volumes:\n    driver: nfs\n    image: registry.example.test/nfsplugin:custom\n', resources)
 
+    def test_volume_parameters_are_strings_scoped_to_one_flame(self):
+        parameters = {'server': 'nfs.example.test', 'share': '/exports/flame',
+                      'mountPermissions': '0770', 'onDelete': 'retain'}
+        values = {'flames': [
+            {'gateway': {'hostname': 'flame.example.test'},
+             'volumes': {'driver': 'nfs', 'parameters': parameters}},
+            {'volumes': {'driver': 'nfs'}},
+        ]}
+        resources = render(values, 'flames.yaml').stdout
+        first, second = resources.split('kind: FlameCluster')[1:]
+        self.assertIn('    parameters:\n      mountPermissions: "0770"\n      onDelete: retain\n'
+                      '      server: nfs.example.test\n      share: /exports/flame\n', first)
+        self.assertNotIn('parameters:', second)
+
     def test_rollout_override_preserves_the_full_stored_flames_list(self):
         values = {'flames': [
             {'name': 'training', 'namespace': 'training-ns', 'endpoint': '192.168.3.10:32080', 'nodePort': 32080,
